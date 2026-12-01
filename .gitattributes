@@ -1,0 +1,17 @@
+
+# ソースコード・設定ファイルはLFに統一
+* text=auto eol=lf
+
+# バイナリファイルは改行変換しない
+*.bin binary
+*.elf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.zip binary
+*.gz binary
+*.woff binary
+*.woff2 binary
