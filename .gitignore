@@ -1,0 +1,27 @@
+# ESP-IDF build artifacts
+build/
+managed_components/
+sdkconfig
+sdkconfig.old
+
+# Binary and debug files
+*.elf
+*.bin
+*.map
+*.log
+
+# IDE and OS files
+.DS_Store
+.vscode/
+.idea/
+
+# Temporary archives
+*.zip
+
+# Historical font layout versions
+/_font_v*/
+
+# Backup and copied source files
+/main/*.BAK
+/main/*.bak
+/main/* - *.c

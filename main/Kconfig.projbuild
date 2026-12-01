@@ -1,0 +1,27 @@
+menu "Svartpilen Dashboard"
+
+choice SVARTPILEN_CAN_BITRATE_CHOICE
+    prompt "CAN bus bitrate"
+    default SVARTPILEN_CAN_BITRATE_500K
+    help
+        Select the vehicle CAN bitrate. The default 500 kbit/s is provisional;
+        verify the motorcycle bus bitrate before connecting to the vehicle.
+
+config SVARTPILEN_CAN_BITRATE_125K
+    bool "125 kbit/s"
+
+config SVARTPILEN_CAN_BITRATE_250K
+    bool "250 kbit/s"
+
+config SVARTPILEN_CAN_BITRATE_500K
+    bool "500 kbit/s"
+
+endchoice
+
+config SVARTPILEN_CAN_BITRATE
+    int
+    default 125000 if SVARTPILEN_CAN_BITRATE_125K
+    default 250000 if SVARTPILEN_CAN_BITRATE_250K
+    default 500000 if SVARTPILEN_CAN_BITRATE_500K
+
+endmenu

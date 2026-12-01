@@ -1,0 +1,112 @@
+# This file was generated using idf.py save-defconfig or menuconfig [D] key. It can be edited manually.
+# Espressif IoT Development Framework (ESP-IDF) 5.5.6 Project Minimal Configuration
+#
+CONFIG_IDF_TARGET="esp32s3"
+
+#
+# Serial flasher config
+#
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# end of Serial flasher config
+
+#
+# Component config
+#
+
+#
+# ESP PSRAM
+#
+CONFIG_SPIRAM=y
+
+#
+# SPI RAM config
+#
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_XIP_FROM_PSRAM=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_MEMTEST=n
+# end of SPI RAM config
+# end of ESP PSRAM
+
+#
+# ESP System Settings
+#
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+
+#
+# Cache config
+#
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+# end of Cache config
+# end of ESP System Settings
+
+#
+# FreeRTOS
+#
+
+#
+# Kernel
+#
+CONFIG_FREERTOS_HZ=1000
+# end of Kernel
+# end of FreeRTOS
+
+#
+# LVGL
+#
+
+#
+# Memory and Standard Library
+#
+CONFIG_LV_USE_CLIB_MALLOC=y
+CONFIG_LV_USE_CLIB_STRING=y
+CONFIG_LV_USE_CLIB_SPRINTF=y
+# end of Memory and Standard Library
+
+#
+# Operating System (OS)
+#
+CONFIG_LV_OS_FREERTOS=y
+# end of Operating System (OS)
+
+#
+# Rendering Configuration
+#
+
+#
+# Color Settings
+#
+CONFIG_LV_COLOR_DEPTH_16=y
+# end of Color Settings
+
+CONFIG_LV_DEF_REFR_PERIOD=15
+
+#
+# SW
+#
+CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
+# end of SW
+# end of Rendering Configuration
+
+#
+# Text & Font Settings
+#
+
+#
+# Built-in Fonts
+#
+CONFIG_LV_FONT_MONTSERRAT_16=y
+CONFIG_LV_FONT_MONTSERRAT_20=y
+CONFIG_LV_FONT_MONTSERRAT_24=y
+# end of Built-in Fonts
+# end of Text & Font Settings
+
+#
+# Demos
+#
+CONFIG_LV_USE_DEMO_WIDGETS=y
+# end of Demos
+# end of LVGL
+# end of Component config
