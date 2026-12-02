@@ -12,14 +12,16 @@
 3.  車両側へ影響する可能性がある変更を提案・実装しない。
 4.  CAN信号の意味・単位・倍率は、実車ログまたはユーザー確認がない限り推測で確定しない。
 5.  Watchdog対策としてWDTを無効化したり、タイムアウトを安易に延長したりしない。
+6.  基板のCAN終端抵抗（120Ω、DIPスイッチ上段）は**OFFのまま**にする。車両のCANバスには両端に終端が既にあり、ONにすると3つ目の終端になってバスに影響する。出荷時はOFF。確認する場合は、電源OFF・車両未接続の基板単体でCAN-H/CAN-L間の抵抗を測る（ONなら約120Ω）。
 
 ## 2. ハードウェア・ソフトウェア環境
 
   項目              設定
   ----------------- ---------------------------------------
   車両              Husqvarna Svartpilen 701、2019年式
-  MCU               ESP32-S3、PSRAM 8MB
-  LCD               Waveshare ESP32-S3 RGB LCD、800×480
+  ボード            Waveshare ESP32-S3-Touch-LCD-4.3B（B版）
+  MCU               ESP32-S3（WROOM-1-N16R8）、PSRAM 8MB
+  LCD               4.3インチ RGB、800×480
   UI                LVGL 9、`esp_lv_adapter`
   SDK               ESP-IDF 5.5.6
   CANコントローラ   ESP-IDF TWAI
@@ -27,6 +29,8 @@
   CAN ID            標準11-bit IDを中心に受信
   TX GPIO           GPIO15（Listen Onlyのため送信しない）
   RX GPIO           GPIO16
+
+GPIOの割り当ては `esp32-s3-touch-lcd-43b-gpio-datasheet.md` を参照。**B無し版（ESP32-S3-Touch-LCD-4.3）とは割り当てが異なる。** B無し版のCANはGPIO19/GPIO20をUSBと共用し、CH422G EXIO5で切り替える方式で、本プロジェクトのGPIO15/GPIO16とは合わない。
 
 ## 3. 実装対象のCAN信号
 
