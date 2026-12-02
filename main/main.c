@@ -52,6 +52,11 @@ static const char *TAG = "svartpilen_ui";
 #define THROTTLE_RAW_MAX   255U
 #define THROTTLE_BAR_W     358
 
+/* Footer labels: height = font line height (15 px) so the text bottom sits
+   8 px above the bottom of the 480 px screen, matching the header top margin. */
+#define FOOTER_LABEL_H     15
+#define FOOTER_Y           (EXAMPLE_LCD_V_RES - FOOTER_LABEL_H - 8)
+
 static lv_obj_t *can_status_label;
 static lv_obj_t *can_status_box;
 static lv_obj_t *speed_value;
@@ -259,11 +264,10 @@ static void create_dashboard(void)
     make_label(trip_panel, "km", 306, 37, 54, 26,
                &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
 
-    /* Footer */
-    make_separator(screen, 16, 418, 768, 1);
-    make_label(screen, "HUSQVARNA / 701", 16, 430, 280, 26,
+    /* Footer: no separator line; labels sit at the bottom edge of the screen. */
+    make_label(screen, "HUSQVARNA / 701", 16, FOOTER_Y, 280, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    make_label(screen, "RACING MODE", 590, 430, 194, 26,
+    make_label(screen, "RACING MODE", 590, FOOTER_Y, 194, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
 
     /* System version (PROJECT_VER), right-aligned just left of "RACING MODE". */
@@ -275,8 +279,8 @@ static void create_dashboard(void)
     char version_text[40];
     snprintf(version_text, sizeof(version_text), "v%s",
              esp_app_get_description()->version);
-    make_label(screen, version_text, version_right - version_w, 430,
-               version_w, 26,
+    make_label(screen, version_text, version_right - version_w, FOOTER_Y,
+               version_w, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
 }
 
