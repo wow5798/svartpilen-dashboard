@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "can_bus.h"
@@ -260,6 +261,19 @@ static void create_dashboard(void)
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
     make_label(screen, "RACING MODE", 590, 430, 194, 26,
                &lv_font_dinish_semibold_16, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
+
+    /* System version (PROJECT_VER), right-aligned just left of "RACING MODE". */
+    lv_point_t racing_size;
+    lv_text_get_size(&racing_size, "RACING MODE", &lv_font_dinish_semibold_16,
+                     0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    const int version_right = 784 - racing_size.x - 16;
+    const int version_w = 200;
+    char version_text[40];
+    snprintf(version_text, sizeof(version_text), "v%s",
+             esp_app_get_description()->version);
+    make_label(screen, version_text, version_right - version_w, 430,
+               version_w, 26,
+               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
 }
 
 static bool is_fresh(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms)
