@@ -47,6 +47,10 @@ static const char *TAG = "svartpilen_ui";
 #define RPM_HOLD_MS        500U   /* last non-zero 0x120 RPM candidate */
 #define GEAR_TIMEOUT_MS    300U   /* 0x129 */
 #define COOLANT_TIMEOUT_MS 2000U  /* 0x540 D0 == 0x04 */
+#define THROTTLE_TIMEOUT_MS 300U  /* 0x120 D2 */
+
+#define THROTTLE_RAW_MAX   255U
+#define THROTTLE_BAR_W     358
 
 static lv_obj_t *can_status_label;
 static lv_obj_t *can_status_box;
@@ -242,7 +246,7 @@ static void create_dashboard(void)
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
     throttle_value = make_label(throttle_panel, "---/255", 240, 8, 138, 36,
                                 &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_RIGHT);
-    make_box(throttle_panel, 20, 54, 358, 14, C_BAR_OFF, 5);
+    make_box(throttle_panel, 20, 54, THROTTLE_BAR_W, 14, C_BAR_OFF, 5);
     throttle_bar = make_box(throttle_panel, 20, 54, 1, 14, C_ORANGE, 5);
 
     lv_obj_t *trip_panel = make_box(screen, 414, 321, 378, 82, C_PANEL, 12);
@@ -335,6 +339,8 @@ static void can_ui_update(lv_timer_t *timer)
         is_fresh(now_ms, data.last_rx_129_ms, GEAR_TIMEOUT_MS);
     const bool coolant_valid = data.seen_coolant &&
         is_fresh(now_ms, data.last_coolant_ms, COOLANT_TIMEOUT_MS);
+    const bool throttle_valid = data.seen_120 &&
+        is_fresh(now_ms, data.last_rx_120_ms, THROTTLE_TIMEOUT_MS);
 
     char text[24];
 
@@ -368,10 +374,20 @@ static void can_ui_update(lv_timer_t *timer)
         lv_label_set_text(coolant_value, "--");
     }
 
-    /* Throttle, speed, voltage and trip distance: not defined in
-       CAN_DATASHEET.md, so always shown as not acquired. */
-    lv_label_set_text(throttle_value, "---/255");
-    lv_obj_set_width(throttle_bar, 1);
+    /* THROTTLE: 0x120 D2 raw value 0-255, no scaling. */
+    if (throttle_valid) {
+        snprintf(text, sizeof(text), "%u/255", (unsigned int)data.throttle_raw);
+        lv_label_set_text(throttle_value, text);
+        int32_t width = (int32_t)((data.throttle_raw * THROTTLE_BAR_W) /
+                                  THROTTLE_RAW_MAX);
+        lv_obj_set_width(throttle_bar, width < 1 ? 1 : width);
+    } else {
+        lv_label_set_text(throttle_value, "---/255");
+        lv_obj_set_width(throttle_bar, 1);
+    }
+
+    /* Speed, voltage and trip distance: not defined in CAN_DATASHEET.md,
+       so always shown as not acquired. */
     lv_label_set_text(speed_value, "--");
     lv_label_set_text(voltage_value, "--");
     lv_label_set_text(trip_value, "--");

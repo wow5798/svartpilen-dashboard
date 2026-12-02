@@ -27,6 +27,8 @@ typedef struct {
     uint8_t coolant_raw;
     /* 0x129 D0 upper nibble. 0 = N, 1..6 = gear. */
     uint8_t gear_129;
+    /* 0x120 D2 throttle candidate. Raw value 0-255, no scaling. */
+    uint8_t throttle_raw;
     uint8_t throttle_map;
     uint8_t requested_throttle_map;
     bool kill_switch_run;

@@ -30,6 +30,9 @@ uint32_t can_decoder_process(const twai_message_t *message,
             snapshot->seen_rpm_nonzero = true;
             flags |= CAN_DECODE_RPM_NONZERO;
         }
+        /* Throttle candidate: D2 raw, no scaling. Zero is a valid value
+           (throttle closed), so every frame updates it. */
+        snapshot->throttle_raw = d[2];
         snapshot->kill_switch_run = (d[3] & 0x10) != 0;
         snapshot->throttle_map = d[4] & 0x01;
         snapshot->seen_120 = true;
