@@ -1,11 +1,11 @@
 #include <assert.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 
 #include "esp_err.h"
 #include "esp_log.h"
 #include "can_bus.h"
-#include "esp_log.h"
 #include "esp_lv_adapter.h"
 #include "lvgl.h"
 #include "waveshare_rgb_lcd_port.h"
@@ -35,6 +35,18 @@ static const char *TAG = "svartpilen_ui";
 #define LCD_W 800
 #define LCD_H 480
 
+/* RPM bar: provisional full scale. Not the official rev limit. */
+#define RPM_BAR_MAX        10000U
+#define RPM_SEGMENT_COUNT  18
+#define RPM_BAR_X          16
+#define RPM_BAR_W          768
+#define RPM_BAR_GAP        3
+
+/* Provisional freshness limits (not yet derived from vehicle log timing). */
+#define RPM_HOLD_MS        500U   /* last non-zero 0x120 RPM candidate */
+#define GEAR_TIMEOUT_MS    300U   /* 0x129 */
+#define COOLANT_TIMEOUT_MS 2000U  /* 0x540 D0 == 0x04 */
+
 static lv_obj_t *can_status_label;
 static lv_obj_t *can_status_box;
 static lv_obj_t *speed_value;
@@ -44,8 +56,13 @@ static lv_obj_t *voltage_value;
 static lv_obj_t *throttle_value;
 static lv_obj_t *trip_value;
 static lv_obj_t *throttle_bar;
-static lv_obj_t *rpm_segments[18];
+static lv_obj_t *rpm_segments[RPM_SEGMENT_COUNT];
 static lv_obj_t *rpm_value;
+static int rpm_lit_count = -1;
+
+/* Written by the CAN RX task callback, applied by the LVGL timer. */
+static atomic_int pending_can_state = CAN_BUS_STOPPED;
+static int applied_can_state = -1;
 
 static lv_obj_t *make_box(lv_obj_t *parent, int x, int y, int w, int h,
                           uint32_t color, int radius)
@@ -94,37 +111,70 @@ static uint32_t rpm_color(int index)
     return C_RED;
 }
 
+/* X position of a given RPM on the bar (0 .. RPM_BAR_MAX -> bar left .. right). */
+static int rpm_bar_x(uint32_t rpm)
+{
+    return RPM_BAR_X + (int)((rpm * RPM_BAR_W) / RPM_BAR_MAX);
+}
+
 static void create_rpm_scale(lv_obj_t *screen)
 {
-    const int count = 18;
-    const int x0 = 16;
     const int y = 94;
-    const int gap = 3;
-    const int segment_w = 41;
     const int segment_h = 14;
-    const int active_count = 0;
 
-    for (int i = 0; i < count; i++) {
-        rpm_segments[i] = make_box(screen,
-                                   x0 + i * (segment_w + gap), y,
-                                   segment_w, segment_h,
-                                   i < active_count ? rpm_color(i) : C_BAR_OFF,
-                                   4);
+    /* Segments fill RPM_BAR_X .. RPM_BAR_X + RPM_BAR_W exactly,
+       each covering RPM_BAR_MAX / RPM_SEGMENT_COUNT RPM. */
+    for (int i = 0; i < RPM_SEGMENT_COUNT; i++) {
+        const int x_start = RPM_BAR_X +
+            (i * (RPM_BAR_W + RPM_BAR_GAP)) / RPM_SEGMENT_COUNT;
+        const int x_end = RPM_BAR_X +
+            ((i + 1) * (RPM_BAR_W + RPM_BAR_GAP)) / RPM_SEGMENT_COUNT -
+            RPM_BAR_GAP;
+        rpm_segments[i] = make_box(screen, x_start, y,
+                                   x_end - x_start, segment_h,
+                                   C_BAR_OFF, 4);
     }
 
-    const int tick_x[] = {18, 284, 550, 782};
+    const uint32_t tick_rpm[] = {0, 4000, 8000, RPM_BAR_MAX};
     for (int i = 0; i < 4; i++) {
-        make_box(screen, tick_x[i], 115, 2, 8, C_TEXT, 0);
+        int x = rpm_bar_x(tick_rpm[i]) - 1;
+        if (x < RPM_BAR_X) x = RPM_BAR_X;
+        if (x > RPM_BAR_X + RPM_BAR_W - 2) x = RPM_BAR_X + RPM_BAR_W - 2;
+        make_box(screen, x, 115, 2, 8, C_TEXT, 0);
     }
 
-    make_label(screen, "0", 15, 124, 70, 20,
+    make_label(screen, "0", RPM_BAR_X, 124, 70, 20,
                &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    make_label(screen, "4,000", 235, 124, 100, 20,
+    make_label(screen, "4,000", rpm_bar_x(4000) - 50, 124, 100, 20,
                &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_CENTER);
-    make_label(screen, "8,000", 500, 124, 100, 20,
+    make_label(screen, "8,000", rpm_bar_x(8000) - 50, 124, 100, 20,
                &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_CENTER);
-    make_label(screen, "MAX", 726, 124, 62, 20,
+    make_label(screen, "10,000", RPM_BAR_X + RPM_BAR_W - 80, 124, 80, 20,
                &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+}
+
+/* Updates segment colors only when the lit count changes. */
+static void set_rpm_bar(bool valid, uint32_t rpm)
+{
+    int lit = 0;
+    if (valid) {
+        if (rpm > RPM_BAR_MAX) rpm = RPM_BAR_MAX;
+        lit = (int)((rpm * RPM_SEGMENT_COUNT + RPM_BAR_MAX / 2) / RPM_BAR_MAX);
+    }
+    if (lit == rpm_lit_count) {
+        return;
+    }
+
+    for (int i = 0; i < RPM_SEGMENT_COUNT; i++) {
+        const bool was_on = i < rpm_lit_count;
+        const bool on = i < lit;
+        if (rpm_lit_count < 0 || was_on != on) {
+            lv_obj_set_style_bg_color(rpm_segments[i],
+                                      lv_color_hex(on ? rpm_color(i) : C_BAR_OFF),
+                                      LV_PART_MAIN);
+        }
+    }
+    rpm_lit_count = lit;
 }
 
 static void create_dashboard(void)
@@ -217,98 +267,8 @@ static bool is_fresh(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms)
     return (uint32_t)(now_ms - last_rx_ms) <= timeout_ms;
 }
 
-static void can_ui_update(lv_timer_t *timer)
+static void apply_can_status(can_bus_state_t state)
 {
-    (void)timer;
-
-    can_bus_snapshot_t data;
-    if (!can_bus_get_snapshot(&data)) {
-        return;
-    }
-
-    const uint32_t now_ms = esp_log_timestamp();
-    const bool rpm_540_valid = data.seen_540 &&
-        is_fresh(now_ms, data.last_rx_540_ms, 500);
-    const bool rpm_120_valid = data.seen_120 &&
-        is_fresh(now_ms, data.last_rx_120_ms, 300);
-    const bool coolant_valid = rpm_540_valid;
-    const bool throttle_valid = data.seen_120 &&
-        is_fresh(now_ms, data.last_rx_120_ms, 300);
-    const bool gear_129_valid = data.seen_129 &&
-        is_fresh(now_ms, data.last_rx_129_ms, 300);
-
-    uint16_t rpm = 0;
-    bool rpm_valid = false;
-    if (rpm_540_valid) {
-        rpm = data.rpm_540;
-        rpm_valid = true;
-    } else if (rpm_120_valid) {
-        rpm = data.rpm_120;
-        rpm_valid = true;
-    }
-
-    char text[24];
-    if (rpm_valid) {
-        snprintf(text, sizeof(text), "%u RPM", (unsigned int)rpm);
-    } else {
-        snprintf(text, sizeof(text), "---- RPM");
-    }
-    lv_label_set_text(rpm_value, text);
-
-    /* The datasheet does not specify the RPM bar's full-scale value.
-       Keep the numeric RPM authoritative and do not invent a bar scale. */
-    for (int i = 0; i < 18; i++) {
-        lv_obj_set_style_bg_color(rpm_segments[i], lv_color_hex(C_BAR_OFF), LV_PART_MAIN);
-    }
-
-    if (rpm_540_valid && data.gear_540 <= 6) {
-        if (data.gear_540 == 0) {
-            lv_label_set_text(gear_value, "N");
-        } else {
-            snprintf(text, sizeof(text), "%u", (unsigned int)data.gear_540);
-            lv_label_set_text(gear_value, text);
-        }
-    } else if (gear_129_valid && data.gear_129 <= 6) {
-        if (data.gear_129 == 0) {
-            lv_label_set_text(gear_value, "N");
-        } else {
-            snprintf(text, sizeof(text), "%u", (unsigned int)data.gear_129);
-            lv_label_set_text(gear_value, text);
-        }
-    } else {
-        lv_label_set_text(gear_value, "-");
-    }
-
-    if (coolant_valid) {
-        const float coolant_c = (float)data.coolant_raw / 10.0f;
-        snprintf(text, sizeof(text), "%.1f", (double)coolant_c);
-        lv_label_set_text(coolant_value, text);
-    } else {
-        lv_label_set_text(coolant_value, "--");
-    }
-
-    if (throttle_valid) {
-        snprintf(text, sizeof(text), "%u/255", (unsigned int)data.throttle_raw);
-        lv_label_set_text(throttle_value, text);
-        const int bar_width = (int)((358U * data.throttle_raw) / 255U);
-        lv_obj_set_width(throttle_bar, bar_width > 0 ? bar_width : 1);
-    } else {
-        lv_label_set_text(throttle_value, "---/255");
-        lv_obj_set_width(throttle_bar, 1);
-    }
-
-    /* Speed, voltage and trip distance are not supplied by the documented CAN IDs. */
-    lv_label_set_text(speed_value, "--");
-    lv_label_set_text(voltage_value, "--");
-    lv_label_set_text(trip_value, "--");
-}
-
-static void can_status_changed(can_bus_state_t state)
-{
-    if (can_status_label == NULL) {
-        return;
-    }
-
     const char *text = "CAN OFFLINE";
     uint32_t color = 0x087B43;
     uint32_t text_color = C_TEXT;
@@ -332,14 +292,81 @@ static void can_status_changed(can_bus_state_t state)
         break;
     }
 
-    if (esp_lv_adapter_lock(-1) == ESP_OK) {
-        lv_label_set_text(can_status_label, text);
-        lv_obj_set_style_bg_color(can_status_box,
-                                  lv_color_hex(color), LV_PART_MAIN);
-        lv_obj_set_style_text_color(can_status_label,
-                                    lv_color_hex(text_color), LV_PART_MAIN);
-        esp_lv_adapter_unlock();
+    lv_label_set_text(can_status_label, text);
+    lv_obj_set_style_bg_color(can_status_box, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_text_color(can_status_label,
+                                lv_color_hex(text_color), LV_PART_MAIN);
+}
+
+/* Runs in the LVGL task (lv_timer), so LVGL is already locked. */
+static void can_ui_update(lv_timer_t *timer)
+{
+    (void)timer;
+
+    const int can_state = atomic_load(&pending_can_state);
+    if (can_state != applied_can_state) {
+        applied_can_state = can_state;
+        apply_can_status((can_bus_state_t)can_state);
     }
+
+    can_bus_snapshot_t data;
+    if (!can_bus_get_snapshot(&data)) {
+        return;
+    }
+
+    const uint32_t now_ms = esp_log_timestamp();
+    const bool rpm_valid = data.seen_rpm_nonzero &&
+        is_fresh(now_ms, data.last_rpm_nonzero_ms, RPM_HOLD_MS);
+    const bool gear_valid = data.seen_129 &&
+        is_fresh(now_ms, data.last_rx_129_ms, GEAR_TIMEOUT_MS);
+    const bool coolant_valid = data.seen_coolant &&
+        is_fresh(now_ms, data.last_coolant_ms, COOLANT_TIMEOUT_MS);
+
+    char text[24];
+
+    /* RPM: 0x120 D0-D1 only. */
+    if (rpm_valid) {
+        snprintf(text, sizeof(text), "%u RPM", (unsigned int)data.rpm_120);
+    } else {
+        snprintf(text, sizeof(text), "---- RPM");
+    }
+    lv_label_set_text(rpm_value, text);
+    set_rpm_bar(rpm_valid, data.rpm_120);
+
+    /* GEAR: 0x129 D0 upper nibble only. Valid values: 0 = N, 1..6.
+       Any other value is shown as "-". */
+    if (gear_valid && data.gear_129 <= 6) {
+        if (data.gear_129 == 0) {
+            lv_label_set_text(gear_value, "N");
+        } else {
+            snprintf(text, sizeof(text), "%u", (unsigned int)data.gear_129);
+            lv_label_set_text(gear_value, text);
+        }
+    } else {
+        lv_label_set_text(gear_value, "-");
+    }
+
+    /* COOLANT: 0x540 (D0 == 0x04) D2 raw value, no scaling. */
+    if (coolant_valid) {
+        snprintf(text, sizeof(text), "%u", (unsigned int)data.coolant_raw);
+        lv_label_set_text(coolant_value, text);
+    } else {
+        lv_label_set_text(coolant_value, "--");
+    }
+
+    /* Throttle, speed, voltage and trip distance: not defined in
+       CAN_DATASHEET.md, so always shown as not acquired. */
+    lv_label_set_text(throttle_value, "---/255");
+    lv_obj_set_width(throttle_bar, 1);
+    lv_label_set_text(speed_value, "--");
+    lv_label_set_text(voltage_value, "--");
+    lv_label_set_text(trip_value, "--");
+}
+
+/* Called from the CAN RX task. Must not block or touch LVGL. */
+static void can_status_changed(can_bus_state_t state)
+{
+    atomic_store(&pending_can_state, (int)state);
 }
 
 void app_main(void)

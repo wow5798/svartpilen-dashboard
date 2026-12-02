@@ -1,7 +1,6 @@
 #include "can_bus.h"
 
 #include <inttypes.h>
-#include <stdio.h>
 #include <string.h>
 
 #include "can_decoder.h"
@@ -17,14 +16,24 @@ static const char *TAG = "svartpilen_can";
 #define CAN_RX_GPIO GPIO_NUM_16
 #define CAN_RX_TASK_STACK_SIZE 4096
 #define CAN_RX_TASK_PRIORITY 8
+#define CAN_RX_TIMEOUT_MS 200
+#define CAN_STATUS_PERIOD_MS 1000
+#define CAN_STATS_PERIOD_MS 10000
 
 #ifndef CONFIG_SVARTPILEN_CAN_BITRATE
 #define CONFIG_SVARTPILEN_CAN_BITRATE 500000
 #endif
 
 static can_bus_status_callback_t s_status_callback;
+static can_bus_state_t s_last_state = CAN_BUS_STOPPED;
+static bool s_state_notified;
+
+/* Shared with the UI. Written only under s_snapshot_mux. */
 static can_bus_snapshot_t s_snapshot;
 static portMUX_TYPE s_snapshot_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Owned by the CAN RX task only. Decoding happens here without a lock. */
+static can_bus_snapshot_t s_work;
 
 static twai_timing_config_t can_timing_config(void)
 {
@@ -40,57 +49,56 @@ static twai_timing_config_t can_timing_config(void)
     return config;
 }
 
+/* Notifies only on state change so the callback is not called every second. */
 static void notify_status(can_bus_state_t state)
 {
+    if (s_state_notified && state == s_last_state) {
+        return;
+    }
+    s_last_state = state;
+    s_state_notified = true;
+
     if (s_status_callback != NULL) {
         s_status_callback(state);
     }
 }
 
-static void log_can_frame(const twai_message_t *message)
+static void stamp_frame(uint32_t id, uint32_t now_ms)
 {
-    char data_text[3 * 8 + 1] = {0};
-    size_t offset = 0;
-
-    for (uint8_t i = 0; i < message->data_length_code && i < 8; i++) {
-        int written = snprintf(&data_text[offset], sizeof(data_text) - offset,
-                               "%s%02X", i == 0 ? "" : " ", message->data[i]);
-        if (written <= 0 || (size_t)written >= sizeof(data_text) - offset) {
-            break;
-        }
-        offset += (size_t)written;
+    switch (id) {
+    case 0x120: s_work.last_rx_120_ms = now_ms; break;
+    case 0x129: s_work.last_rx_129_ms = now_ms; break;
+    case 0x12A: s_work.last_rx_12a_ms = now_ms; break;
+    case 0x12B: s_work.last_rx_12b_ms = now_ms; break;
+    case 0x290: s_work.last_rx_290_ms = now_ms; break;
+    case 0x450: s_work.last_rx_450_ms = now_ms; break;
+    case 0x540: s_work.last_rx_540_ms = now_ms; break;
+    default: break;
     }
-
-    ESP_LOGI(TAG, "RX %s ID=0x%03" PRIX32 " DLC=%u DATA=[%s]",
-             message->extd ? "EXT" : "STD",
-             message->identifier,
-             (unsigned int)message->data_length_code,
-             data_text);
 }
 
-static void update_snapshot(const twai_message_t *message)
+/* Returns true when the frame belonged to a known ID. No logging here. */
+static bool update_snapshot(const twai_message_t *message)
 {
+    const uint32_t flags = can_decoder_process(message, &s_work);
+    if (flags == CAN_DECODE_NONE) {
+        return false;
+    }
+
     const uint32_t now_ms = esp_log_timestamp();
+    stamp_frame(message->identifier, now_ms);
+    if ((flags & CAN_DECODE_RPM_NONZERO) != 0) {
+        s_work.last_rpm_nonzero_ms = now_ms;
+    }
+    if ((flags & CAN_DECODE_COOLANT) != 0) {
+        s_work.last_coolant_ms = now_ms;
+    }
 
+    /* Critical section holds only a small struct copy. */
     portENTER_CRITICAL(&s_snapshot_mux);
-    const bool decoded = can_decoder_process(message, &s_snapshot);
-    if (decoded) {
-        switch (message->identifier) {
-        case 0x120: s_snapshot.last_rx_120_ms = now_ms; break;
-        case 0x129: s_snapshot.last_rx_129_ms = now_ms; break;
-        case 0x12A: s_snapshot.last_rx_12a_ms = now_ms; break;
-        case 0x12B: s_snapshot.last_rx_12b_ms = now_ms; break;
-        case 0x290: s_snapshot.last_rx_290_ms = now_ms; break;
-        case 0x450: s_snapshot.last_rx_450_ms = now_ms; break;
-        case 0x540: s_snapshot.last_rx_540_ms = now_ms; break;
-        default: break;
-        }
-    }
+    s_snapshot = s_work;
     portEXIT_CRITICAL(&s_snapshot_mux);
-
-    if (decoded) {
-        ESP_LOGD(TAG, "Decoded CAN ID=0x%03" PRIX32, message->identifier);
-    }
+    return true;
 }
 
 bool can_bus_get_snapshot(can_bus_snapshot_t *snapshot)
@@ -100,16 +108,46 @@ bool can_bus_get_snapshot(can_bus_snapshot_t *snapshot)
     }
 
     portENTER_CRITICAL(&s_snapshot_mux);
-    memcpy(snapshot, &s_snapshot, sizeof(*snapshot));
+    *snapshot = s_snapshot;
     portEXIT_CRITICAL(&s_snapshot_mux);
     return true;
+}
+
+static void check_bus_status(void)
+{
+    twai_status_info_t status;
+    if (twai_get_status_info(&status) != ESP_OK) {
+        return;
+    }
+
+    if (status.state == TWAI_STATE_BUS_OFF) {
+        notify_status(CAN_BUS_BUS_OFF);
+    } else if (status.state == TWAI_STATE_RUNNING) {
+        notify_status(CAN_BUS_LISTENING);
+    } else {
+        notify_status(CAN_BUS_ERROR);
+    }
+}
+
+static void log_stats(uint32_t rx_total, uint32_t rx_decoded)
+{
+    twai_status_info_t status;
+    if (twai_get_status_info(&status) == ESP_OK) {
+        ESP_LOGI(TAG, "stats %ds: rx=%" PRIu32 " decoded=%" PRIu32
+                 " missed=%" PRIu32 " overrun=%" PRIu32 " bus_err=%" PRIu32,
+                 CAN_STATS_PERIOD_MS / 1000, rx_total, rx_decoded,
+                 status.rx_missed_count, status.rx_overrun_count,
+                 status.bus_error_count);
+    } else {
+        ESP_LOGI(TAG, "stats %ds: rx=%" PRIu32 " decoded=%" PRIu32,
+                 CAN_STATS_PERIOD_MS / 1000, rx_total, rx_decoded);
+    }
 }
 
 static void can_rx_task(void *argument)
 {
     (void)argument;
     twai_message_t message;
-    twai_status_info_t status;
 
     notify_status(CAN_BUS_LISTENING);
     ESP_LOGI(TAG, "Listen Only active: TX=GPIO%d RX=GPIO%d bitrate=%d",
@@ -117,13 +155,18 @@ static void can_rx_task(void *argument)
              CONFIG_SVARTPILEN_CAN_BITRATE);
 
     TickType_t last_status_tick = xTaskGetTickCount();
+    TickType_t last_stats_tick = last_status_tick;
+    uint32_t rx_total = 0;
+    uint32_t rx_decoded = 0;
 
     for (;;) {
-        esp_err_t result = twai_receive(&message, pdMS_TO_TICKS(200));
+        /* Blocks up to CAN_RX_TIMEOUT_MS; the task sleeps while idle. */
+        const esp_err_t result =
+            twai_receive(&message, pdMS_TO_TICKS(CAN_RX_TIMEOUT_MS));
         if (result == ESP_OK) {
-            if (!message.rtr) {
-                log_can_frame(&message);
-                update_snapshot(&message);
+            rx_total++;
+            if (!message.rtr && update_snapshot(&message)) {
+                rx_decoded++;
             }
         } else if (result != ESP_ERR_TIMEOUT) {
             ESP_LOGE(TAG, "twai_receive failed: %s", esp_err_to_name(result));
@@ -131,17 +174,16 @@ static void can_rx_task(void *argument)
             vTaskDelay(pdMS_TO_TICKS(500));
         }
 
-        if ((xTaskGetTickCount() - last_status_tick) >= pdMS_TO_TICKS(1000)) {
-            last_status_tick = xTaskGetTickCount();
-            if (twai_get_status_info(&status) == ESP_OK) {
-                if (status.state == TWAI_STATE_BUS_OFF) {
-                    notify_status(CAN_BUS_BUS_OFF);
-                } else if (status.state == TWAI_STATE_RUNNING) {
-                    notify_status(CAN_BUS_LISTENING);
-                } else {
-                    notify_status(CAN_BUS_ERROR);
-                }
-            }
+        const TickType_t now_tick = xTaskGetTickCount();
+        if ((now_tick - last_status_tick) >= pdMS_TO_TICKS(CAN_STATUS_PERIOD_MS)) {
+            last_status_tick = now_tick;
+            check_bus_status();
+        }
+        if ((now_tick - last_stats_tick) >= pdMS_TO_TICKS(CAN_STATS_PERIOD_MS)) {
+            last_stats_tick = now_tick;
+            log_stats(rx_total, rx_decoded);
+            rx_total = 0;
+            rx_decoded = 0;
         }
     }
 }
@@ -149,6 +191,7 @@ static void can_rx_task(void *argument)
 esp_err_t can_bus_start(can_bus_status_callback_t status_callback)
 {
     s_status_callback = status_callback;
+    memset(&s_work, 0, sizeof(s_work));
 
     const twai_general_config_t general_config =
         TWAI_GENERAL_CONFIG_DEFAULT(CAN_TX_GPIO, CAN_RX_GPIO,
