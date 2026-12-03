@@ -1,0 +1,130 @@
+#include "di_button.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ble_hid.h"
+#include "driver/i2c.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "waveshare_rgb_lcd_port.h"
+
+static const char *TAG = "di_button";
+
+/*
+ * CH422G: each command is its own I2C address.
+ *   0x24 system parameter (bit0 IO_OE: 1 = EXIO0-7 outputs, 0 = inputs)
+ *   0x38 EXIO0-7 output latch
+ *   0x26 EXIO0-7 input read
+ * The direction is shared by all eight EXIO pins, and the board keeps them as
+ * outputs (backlight EXIO2, touch reset EXIO1, SD CS EXIO4). To read DI0
+ * (EXIO0), the bank is switched to input for one read and straight back to
+ * output, with the output latch rewritten (well under 1 ms). Per the board
+ * schematic, DISP and SD_CS have pull-ups, so they hold during that window;
+ * the touch reset line keeps its level over such a short time.
+ */
+#define CH422G_ADDR_SYSTEM     0x24
+#define CH422G_ADDR_OUTPUT     0x38
+#define CH422G_ADDR_INPUT      0x26
+#define CH422G_SYSTEM_OUTPUT   0x01
+#define CH422G_SYSTEM_INPUT    0x00
+/* Same value waveshare_rgb_lcd_backlight_on() writes: EXIO1 touch reset
+   released, EXIO2 backlight on, EXIO3/EXIO4 high, EXIO0/EXIO5 low. */
+#define CH422G_OUTPUT_STATE    0x1E
+#define DI0_BIT                0x01   /* EXIO0 */
+
+#define SAMPLE_PERIOD_MS       20
+#define DEBOUNCE_SAMPLES       3      /* 60 ms stable */
+#define LONG_PRESS_MS          700    /* held this long: previous track */
+#define I2C_TIMEOUT_TICKS      pdMS_TO_TICKS(20)
+#define TASK_STACK_SIZE        3072
+#define TASK_PRIORITY          2
+
+static esp_err_t ch422g_write(uint8_t addr, uint8_t value)
+{
+    return i2c_master_write_to_device(I2C_MASTER_NUM, addr, &value, 1,
+                                      I2C_TIMEOUT_TICKS);
+}
+
+/* Returns true and the raw EXIO0-7 levels on success. Always restores the
+   outputs, even after a failed read. */
+static bool read_exio(uint8_t *levels)
+{
+    esp_err_t err = ch422g_write(CH422G_ADDR_SYSTEM, CH422G_SYSTEM_INPUT);
+    if (err == ESP_OK) {
+        err = i2c_master_read_from_device(I2C_MASTER_NUM, CH422G_ADDR_INPUT,
+                                          levels, 1, I2C_TIMEOUT_TICKS);
+    }
+    const esp_err_t restore1 = ch422g_write(CH422G_ADDR_SYSTEM, CH422G_SYSTEM_OUTPUT);
+    const esp_err_t restore2 = ch422g_write(CH422G_ADDR_OUTPUT, CH422G_OUTPUT_STATE);
+    if (restore1 != ESP_OK || restore2 != ESP_OK) {
+        ESP_LOGW(TAG, "CH422G output restore failed: %s / %s",
+                 esp_err_to_name(restore1), esp_err_to_name(restore2));
+    }
+    return err == ESP_OK;
+}
+
+static void di_button_task(void *argument)
+{
+    (void)argument;
+
+    bool stable_pressed = false;
+    bool candidate = false;
+    int same_count = 0;
+    uint32_t errors = 0;
+    TickType_t pressed_at = 0;
+    bool long_sent = false;
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(SAMPLE_PERIOD_MS));
+
+        uint8_t levels = 0xFF;
+        if (!read_exio(&levels)) {
+            if ((errors++ % 250) == 0) {   /* at most every ~5 s */
+                ESP_LOGW(TAG, "CH422G read failed");
+            }
+            continue;
+        }
+
+        const bool pressed = (levels & DI0_BIT) == 0;
+        if (pressed == candidate) {
+            if (same_count < DEBOUNCE_SAMPLES) {
+                same_count++;
+            }
+        } else {
+            candidate = pressed;
+            same_count = 1;
+        }
+
+        /* Short press (released before LONG_PRESS_MS): next track, sent on
+           release. Long press: previous track, sent as soon as the hold
+           reaches LONG_PRESS_MS; the release then sends nothing. */
+        if (same_count >= DEBOUNCE_SAMPLES && candidate != stable_pressed) {
+            stable_pressed = candidate;
+            ESP_LOGI(TAG, "DI0 %s", stable_pressed ? "pressed" : "released");
+            if (stable_pressed) {
+                pressed_at = xTaskGetTickCount();
+                long_sent = false;
+            } else if (!long_sent) {
+                ble_hid_press_media_key(BLE_HID_KEY_NEXT_TRACK);
+            }
+        }
+        if (stable_pressed && !long_sent &&
+            (xTaskGetTickCount() - pressed_at) >= pdMS_TO_TICKS(LONG_PRESS_MS)) {
+            long_sent = true;
+            ESP_LOGI(TAG, "DI0 long press");
+            ble_hid_press_media_key(BLE_HID_KEY_PREV_TRACK);
+        }
+    }
+}
+
+esp_err_t di_button_start(void)
+{
+    if (xTaskCreate(di_button_task, "di_button", TASK_STACK_SIZE, NULL,
+                    TASK_PRIORITY, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create DI0 button task");
+        return ESP_ERR_NO_MEM;
+    }
+    return ESP_OK;
+}

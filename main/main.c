@@ -9,6 +9,7 @@
 #include "esp_log.h"
 #include "ble_time.h"
 #include "can_bus.h"
+#include "di_button.h"
 #include "trip_odometer.h"
 #include "esp_lv_adapter.h"
 #include "lvgl.h"
@@ -522,6 +523,12 @@ void app_main(void)
     if (ble_result != ESP_OK) {
         ESP_LOGE(TAG, "BLE time sync unavailable; clock stays at --:--: %s",
                  esp_err_to_name(ble_result));
+    }
+
+    /* DI0 push button -> next (short) / previous (long) track over BLE HID. */
+    esp_err_t button_result = di_button_start();
+    if (button_result != ESP_OK) {
+        ESP_LOGE(TAG, "DI0 button unavailable: %s", esp_err_to_name(button_result));
     }
 
     /* Today's distance: restored from NVS, integrated from CAN wheel speed. */

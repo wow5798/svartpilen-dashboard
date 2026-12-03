@@ -5,6 +5,7 @@ idf_component_register(
         "can_decoder.c"
         "ble_time.c"
         "ble_hid.c"
+        "di_button.c"
         "trip_odometer.c"
         "font_dinish_bold_88.c"
         "font_dinish_bold_96.c"

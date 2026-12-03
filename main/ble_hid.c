@@ -1,12 +1,16 @@
 #include "ble_hid.h"
 
+#include <stdatomic.h>
 #include <stdint.h>
 
+#include "esp_log.h"
 #include "host/ble_hs.h"
 
-/* Consumer control: report ID 1, two 1-bit usages (Volume Up/Down) plus
-   6 bits of padding. Declared only so iOS accepts the device as HID; no
-   report is ever sent. */
+static const char *TAG = "ble_hid";
+
+/* Consumer control: report ID 1, four 1-bit usages (Volume Up, Volume
+   Down, Scan Next Track, Scan Previous Track) plus 4 bits of padding. Only
+   Next / Previous Track are ever sent (from the DI0 button). */
 static const uint8_t REPORT_MAP[] = {
     0x05, 0x0C,        /* Usage Page (Consumer) */
     0x09, 0x01,        /* Usage (Consumer Control) */
@@ -15,11 +19,13 @@ static const uint8_t REPORT_MAP[] = {
     0x15, 0x00,        /*   Logical Minimum (0) */
     0x25, 0x01,        /*   Logical Maximum (1) */
     0x75, 0x01,        /*   Report Size (1) */
-    0x95, 0x02,        /*   Report Count (2) */
-    0x09, 0xE9,        /*   Usage (Volume Increment) */
-    0x09, 0xEA,        /*   Usage (Volume Decrement) */
+    0x95, 0x04,        /*   Report Count (4) */
+    0x09, 0xE9,        /*   Usage (Volume Increment)     bit 0 */
+    0x09, 0xEA,        /*   Usage (Volume Decrement)     bit 1 */
+    0x09, 0xB5,        /*   Usage (Scan Next Track)      bit 2 */
+    0x09, 0xB6,        /*   Usage (Scan Previous Track)  bit 3 */
     0x81, 0x02,        /*   Input (Data, Variable, Absolute) */
-    0x95, 0x06,        /*   Report Count (6) */
+    0x95, 0x04,        /*   Report Count (4) */
     0x81, 0x03,        /*   Input (Constant) padding */
     0xC0,              /* End Collection */
 };
@@ -59,6 +65,11 @@ static const static_value_t V_MANUFACTURER = { MANUFACTURER, sizeof(MANUFACTURER
 static const static_value_t V_BATTERY = { BATTERY_LEVEL, sizeof(BATTERY_LEVEL) };
 
 static uint16_t s_input_report_handle;
+
+/* Current encrypted connection (BLE_HS_CONN_HANDLE_NONE = none) and whether
+   the host enabled notifications on the input report. */
+static atomic_uint s_conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static atomic_bool s_report_subscribed;
 
 static int access_static(uint16_t conn_handle, uint16_t attr_handle,
                          struct ble_gatt_access_ctxt *ctxt, void *arg)
@@ -142,4 +153,55 @@ int ble_hid_register(void)
         return rc;
     }
     return ble_gatts_add_svcs(SERVICES);
+}
+
+void ble_hid_on_encrypted(uint16_t conn_handle)
+{
+    atomic_store(&s_conn_handle, conn_handle);
+}
+
+void ble_hid_on_disconnect(void)
+{
+    atomic_store(&s_conn_handle, BLE_HS_CONN_HANDLE_NONE);
+    atomic_store(&s_report_subscribed, false);
+}
+
+void ble_hid_on_subscribe(uint16_t attr_handle, bool notify)
+{
+    if (attr_handle == s_input_report_handle) {
+        atomic_store(&s_report_subscribed, notify);
+        ESP_LOGI(TAG, "Input report notifications %s", notify ? "on" : "off");
+    }
+}
+
+static int send_report(uint16_t conn, uint8_t bits)
+{
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(&bits, sizeof(bits));
+    if (om == NULL) {
+        return BLE_HS_ENOMEM;
+    }
+    return ble_gatts_notify_custom(conn, s_input_report_handle, om);
+}
+
+bool ble_hid_press_media_key(ble_hid_media_key_t key)
+{
+    const uint8_t bit = (key == BLE_HID_KEY_PREV_TRACK) ? 0x08 : 0x04;
+    const char *name = (key == BLE_HID_KEY_PREV_TRACK) ? "Previous track" : "Next track";
+
+    const uint16_t conn = (uint16_t)atomic_load(&s_conn_handle);
+    if (conn == BLE_HS_CONN_HANDLE_NONE || !atomic_load(&s_report_subscribed)) {
+        ESP_LOGW(TAG, "%s not sent: iPhone not connected as HID host", name);
+        return false;
+    }
+    /* Press, then release. */
+    int rc = send_report(conn, bit);
+    if (rc == 0) {
+        rc = send_report(conn, 0x00);
+    }
+    if (rc != 0) {
+        ESP_LOGW(TAG, "%s notify failed: rc=%d", name, rc);
+        return false;
+    }
+    ESP_LOGI(TAG, "%s sent", name);
+    return true;
 }

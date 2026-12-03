@@ -327,6 +327,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             return 0;
         }
         ESP_LOGI(TAG, "Link encrypted; discovering CTS");
+        ble_hid_on_encrypted(event->enc_change.conn_handle);
         start_cts_discovery(event->enc_change.conn_handle);
         return 0;
 
@@ -339,8 +340,14 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         }
         return 0;
 
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        ble_hid_on_subscribe(event->subscribe.attr_handle,
+                             event->subscribe.cur_notify);
+        return 0;
+
     case BLE_GAP_EVENT_DISCONNECT:
         s_time_val_handle = 0;
+        ble_hid_on_disconnect();
         ESP_LOGI(TAG, "Disconnected: reason=0x%03X; system clock keeps running",
                  event->disconnect.reason);
         start_advertising();
