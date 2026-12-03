@@ -79,6 +79,7 @@ static const char *TAG = "svartpilen_ui";
 
 static lv_obj_t *clock_value;
 static lv_obj_t *title_value;
+static lv_obj_t *title_icon;
 static lv_obj_t *can_status_label;
 static lv_obj_t *can_status_box;
 static lv_obj_t *speed_value;
@@ -293,8 +294,14 @@ static void create_dashboard(void)
 
     /* Song title (iPhone AMS) in the gap between the bottom row (ends at
        y=403) and the footer (text from y=457): 26 px line centred at y=430.
-       Titles wider than the screen scroll. Empty when nothing is playing. */
-    title_value = make_label(screen, "", 16, 417, 768, 26,
+       A fixed music icon (LVGL LV_SYMBOL_AUDIO, Montserrat 24, 24 px wide)
+       sits at x=16; the title starts 8 px to its right and scrolls inside
+       x=48..784 when too long. Both fonts put the baseline 22 px below the
+       label top, so the same y aligns them. Hidden when nothing is playing. */
+    title_icon = make_label(screen, LV_SYMBOL_AUDIO, 16, 417, 24, 27,
+                            &lv_font_montserrat_24, C_GREEN, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_hidden(title_icon, true);
+    title_value = make_label(screen, "", 48, 417, 736, 26,
                              &lv_font_jp_title_24, C_GREEN, LV_TEXT_ALIGN_LEFT);
     lv_label_set_long_mode(title_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
 
@@ -460,6 +467,7 @@ static void clock_ui_update(lv_timer_t *timer)
     if (title_seq != shown_title_seq) {
         shown_title_seq = title_seq;
         lv_label_set_text(title_value, title);
+        lv_obj_set_hidden(title_icon, title[0] == '\0');
     }
 
     if (!ble_time_is_synced()) {
