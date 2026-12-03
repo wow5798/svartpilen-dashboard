@@ -11,6 +11,7 @@
 #include "ble_time.h"
 #include "can_bus.h"
 #include "di_button.h"
+#include "sys_diag.h"
 #include "trip_odometer.h"
 #include "esp_lv_adapter.h"
 #include "lvgl.h"
@@ -519,6 +520,9 @@ static void can_status_changed(can_bus_state_t state)
 
 void app_main(void)
 {
+    /* Reset reason first, so a crash before the UI is still reported. */
+    sys_diag_start();
+
     const esp_lv_adapter_rotation_t rotation = ESP_LV_ADAPTER_ROTATE_0;
     const esp_lv_adapter_tear_avoid_mode_t tear_mode =
         ESP_LV_ADAPTER_TEAR_AVOID_MODE_DEFAULT_RGB;

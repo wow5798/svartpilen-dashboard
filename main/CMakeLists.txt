@@ -7,6 +7,7 @@ idf_component_register(
         "ble_hid.c"
         "ble_ams.c"
         "di_button.c"
+        "sys_diag.c"
         "trip_odometer.c"
         "font_dinish_bold_88.c"
         "font_dinish_bold_96.c"
