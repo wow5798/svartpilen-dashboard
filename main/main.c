@@ -42,7 +42,7 @@ static const char *TAG = "svartpilen_ui";
 /* RPM bar: provisional full scale. Not the official rev limit. */
 #define RPM_BAR_MAX        10000U
 #define RPM_SEGMENT_COUNT  18
-#define RPM_BAR_X          16
+#define RPM_BAR_X          16     /* flush with the header text at x=16 */
 #define RPM_BAR_W          768
 #define RPM_BAR_GAP        3
 
