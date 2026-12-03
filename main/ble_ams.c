@@ -1,4 +1,5 @@
 #include "ble_ams.h"
+#include "ble_ancs.h"
 
 #include <stdbool.h>
 #include <stdlib.h>
@@ -232,7 +233,6 @@ void ble_ams_on_disconnect(void)
 static int on_track_registered(uint16_t conn_handle, const struct ble_gatt_error *error,
                                struct ble_gatt_attr *attr, void *arg)
 {
-    (void)conn_handle;
     (void)attr;
     (void)arg;
     if (error->status == 0) {
@@ -240,6 +240,8 @@ static int on_track_registered(uint16_t conn_handle, const struct ble_gatt_error
     } else {
         ESP_LOGW(TAG, "Track register failed: status=%d", error->status);
     }
+    /* AMS chain done: next, notifications (ANCS). */
+    ble_ancs_start(conn_handle);
     return 0;
 }
 
@@ -356,6 +358,7 @@ static int on_svc_discovered(uint16_t conn_handle, const struct ble_gatt_error *
     }
     if (s_svc_start == 0) {
         ESP_LOGW(TAG, "iPhone does not expose AMS on this connection");
+        ble_ancs_start(conn_handle);
         return 0;
     }
     ESP_LOGI(TAG, "Found AMS: handles %u-%u", s_svc_start, s_svc_end);

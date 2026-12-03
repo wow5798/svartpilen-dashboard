@@ -6,6 +6,7 @@ idf_component_register(
         "ble_time.c"
         "ble_hid.c"
         "ble_ams.c"
+        "ble_ancs.c"
         "di_button.c"
         "sys_diag.c"
         "trip_odometer.c"

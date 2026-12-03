@@ -1,5 +1,6 @@
 #include "ble_time.h"
 #include "ble_ams.h"
+#include "ble_ancs.h"
 #include "ble_hid.h"
 
 #include <stdatomic.h>
@@ -342,6 +343,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             apply_current_time_mbuf(event->notify_rx.om, "Notify");
         }
         ble_ams_on_notify(event->notify_rx.attr_handle, event->notify_rx.om);
+        ble_ancs_on_notify(event->notify_rx.conn_handle, event->notify_rx.attr_handle,
+                           event->notify_rx.om);
         return 0;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
@@ -353,6 +356,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         s_time_val_handle = 0;
         ble_hid_on_disconnect();
         ble_ams_on_disconnect();
+        ble_ancs_on_disconnect();
         ESP_LOGI(TAG, "Disconnected: reason=0x%03X; system clock keeps running",
                  event->disconnect.reason);
         start_advertising();
