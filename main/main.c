@@ -36,6 +36,7 @@ static const char *TAG = "svartpilen_ui";
 #define C_PANEL_ALT   0x192633
 #define C_TEXT        0xF4F6F8
 #define C_MUTED       0xAAB5C1
+#define C_FOOTER_DIM  0x6E7A87   /* darker grey: footer brand text */
 #define C_LINE        0x40505F
 #define C_ORANGE      0xF58212
 #define C_GREEN       0x16C75B
@@ -307,7 +308,7 @@ static void create_dashboard(void)
 
     /* Footer: no separator line; labels sit at the bottom edge of the screen. */
     make_label(screen, "HUSQVARNA / 701", 16, FOOTER_Y, 280, FOOTER_LABEL_H,
-               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
+               &lv_font_dinish_semibold_16, C_FOOTER_DIM, LV_TEXT_ALIGN_LEFT);
     make_label(screen, "RACING MODE", 590, FOOTER_Y, 194, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
 
