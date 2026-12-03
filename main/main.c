@@ -7,6 +7,7 @@
 #include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "ble_ams.h"
 #include "ble_time.h"
 #include "can_bus.h"
 #include "di_button.h"
@@ -17,6 +18,9 @@
 
 LV_FONT_DECLARE(lv_font_dinish_bold_88);
 LV_FONT_DECLARE(lv_font_dinish_bold_96);
+/* BIZ UDGothic Bold 24 px: ASCII, Latin-1, JIS X 0208 symbols/kana and
+   level 1 + 2 kanji (song title). */
+LV_FONT_DECLARE(lv_font_jp_title_24);
 /* Digits, "-", "N" and space only (SPEED / GEAR values). */
 LV_FONT_DECLARE(lv_font_dinish_bold_112);
 LV_FONT_DECLARE(lv_font_dinish_semibold_14);
@@ -74,6 +78,7 @@ static const char *TAG = "svartpilen_ui";
 #define FOOTER_Y           (EXAMPLE_LCD_V_RES - FOOTER_LABEL_H - 8)
 
 static lv_obj_t *clock_value;
+static lv_obj_t *title_value;
 static lv_obj_t *can_status_label;
 static lv_obj_t *can_status_box;
 static lv_obj_t *speed_value;
@@ -286,6 +291,13 @@ static void create_dashboard(void)
     make_label(trip_panel, "km", TRIP_PANEL_W - 20 - 26, 37, 30, 26,
                &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
 
+    /* Song title (iPhone AMS) in the gap between the bottom row (ends at
+       y=403) and the footer (text from y=457): 26 px line centred at y=430.
+       Titles wider than the screen scroll. Empty when nothing is playing. */
+    title_value = make_label(screen, "", 16, 417, 768, 26,
+                             &lv_font_jp_title_24, C_GREEN, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_long_mode(title_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
+
     /* Footer: no separator line; labels sit at the bottom edge of the screen. */
     make_label(screen, "HUSQVARNA / 701", 16, FOOTER_Y, 280, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
@@ -440,6 +452,15 @@ static void clock_ui_update(lv_timer_t *timer)
 {
     (void)timer;
     static int shown_minute = -1;
+    static uint32_t shown_title_seq;
+
+    /* Song title from the iPhone (AMS); updated only when it changes. */
+    char title[160];
+    const uint32_t title_seq = ble_ams_get_title(title, sizeof(title));
+    if (title_seq != shown_title_seq) {
+        shown_title_seq = title_seq;
+        lv_label_set_text(title_value, title);
+    }
 
     if (!ble_time_is_synced()) {
         return;

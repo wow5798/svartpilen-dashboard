@@ -12,8 +12,10 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 #
 # Partition Table
 #
-# 1.5 MB app partition: NimBLE does not fit in the 1 MB default.
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# Custom table (partitions.csv): 4 MB app for NimBLE + the Japanese title
+# font; nvs/phy_init at the same offsets as the IDF single-app tables.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # end of Partition Table
 
 #
@@ -108,6 +110,10 @@ CONFIG_LV_FONT_MONTSERRAT_16=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 CONFIG_LV_FONT_MONTSERRAT_24=y
 # end of Built-in Fonts
+
+# Song title font (JIS level 1 + 2 kanji) exceeds the default 20-bit glyph
+# bitmap offsets.
+CONFIG_LV_FONT_FMT_TXT_LARGE=y
 # end of Text & Font Settings
 
 #

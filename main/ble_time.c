@@ -1,4 +1,5 @@
 #include "ble_time.h"
+#include "ble_ams.h"
 #include "ble_hid.h"
 
 #include <stdatomic.h>
@@ -123,7 +124,6 @@ static void apply_current_time_mbuf(struct os_mbuf *om, const char *source)
 static int on_cccd_written(uint16_t conn_handle, const struct ble_gatt_error *error,
                            struct ble_gatt_attr *attr, void *arg)
 {
-    (void)conn_handle;
     (void)attr;
     (void)arg;
     if (error->status == 0) {
@@ -131,6 +131,8 @@ static int on_cccd_written(uint16_t conn_handle, const struct ble_gatt_error *er
     } else {
         ESP_LOGW(TAG, "Subscribe to 0x2A2B failed: status=%d", error->status);
     }
+    /* CTS chain done: next, the track title from AMS. */
+    ble_ams_start(conn_handle);
     return 0;
 }
 
@@ -247,6 +249,7 @@ static int on_svc_discovered(uint16_t conn_handle,
 
     if (s_cts_start_handle == 0) {
         ESP_LOGW(TAG, "iPhone does not expose CTS 0x1805 on this connection");
+        ble_ams_start(conn_handle);
         return 0;
     }
 
@@ -338,6 +341,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             event->notify_rx.om != NULL) {
             apply_current_time_mbuf(event->notify_rx.om, "Notify");
         }
+        ble_ams_on_notify(event->notify_rx.attr_handle, event->notify_rx.om);
         return 0;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
@@ -348,6 +352,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         s_time_val_handle = 0;
         ble_hid_on_disconnect();
+        ble_ams_on_disconnect();
         ESP_LOGI(TAG, "Disconnected: reason=0x%03X; system clock keeps running",
                  event->disconnect.reason);
         start_advertising();
