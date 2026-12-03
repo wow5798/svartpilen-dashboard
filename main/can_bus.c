@@ -19,6 +19,7 @@ static const char *TAG = "svartpilen_can";
 #define CAN_RX_TIMEOUT_MS 200
 #define CAN_STATUS_PERIOD_MS 1000
 #define CAN_STATS_PERIOD_MS 10000
+#define CAN_LOG_12B_PERIOD_MS 250
 
 #ifndef CONFIG_SVARTPILEN_CAN_BITRATE
 #define CONFIG_SVARTPILEN_CAN_BITRATE 500000
@@ -144,6 +145,18 @@ static void log_stats(uint32_t rx_total, uint32_t rx_decoded)
     }
 }
 
+#if CONFIG_SVARTPILEN_CAN_LOG_12B
+/* Diagnostic only: logs the latest 0x12B frame, rate-limited by the caller.
+   Never call this per frame (see CAN_DATASHEET.md section 7). */
+static void log_12b(const uint8_t *d, uint32_t frames)
+{
+    ESP_LOGI(TAG, "12B n=%" PRIu32 " D=[%02X %02X %02X %02X %02X %02X %02X %02X]"
+             " lean_raw=%d tilt_raw=%d",
+             frames, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7],
+             (int)s_work.lean_raw, (int)s_work.tilt_raw);
+}
+#endif
+
 static void can_rx_task(void *argument)
 {
     (void)argument;
@@ -158,6 +171,11 @@ static void can_rx_task(void *argument)
     TickType_t last_stats_tick = last_status_tick;
     uint32_t rx_total = 0;
     uint32_t rx_decoded = 0;
+#if CONFIG_SVARTPILEN_CAN_LOG_12B
+    TickType_t last_12b_tick = last_status_tick;
+    uint8_t last_12b[8] = {0};
+    uint32_t frames_12b = 0;
+#endif
 
     for (;;) {
         /* Blocks up to CAN_RX_TIMEOUT_MS; the task sleeps while idle. */
@@ -168,6 +186,13 @@ static void can_rx_task(void *argument)
             if (!message.rtr && update_snapshot(&message)) {
                 rx_decoded++;
             }
+#if CONFIG_SVARTPILEN_CAN_LOG_12B
+            if (!message.rtr && !message.extd && message.identifier == 0x12B &&
+                message.data_length_code == 8) {
+                memcpy(last_12b, message.data, sizeof(last_12b));
+                frames_12b++;
+            }
+#endif
         } else if (result != ESP_ERR_TIMEOUT) {
             ESP_LOGE(TAG, "twai_receive failed: %s", esp_err_to_name(result));
             notify_status(CAN_BUS_ERROR);
@@ -185,6 +210,15 @@ static void can_rx_task(void *argument)
             rx_total = 0;
             rx_decoded = 0;
         }
+#if CONFIG_SVARTPILEN_CAN_LOG_12B
+        if ((now_tick - last_12b_tick) >= pdMS_TO_TICKS(CAN_LOG_12B_PERIOD_MS)) {
+            last_12b_tick = now_tick;
+            if (frames_12b > 0) {
+                log_12b(last_12b, frames_12b);
+                frames_12b = 0;
+            }
+        }
+#endif
     }
 }
 

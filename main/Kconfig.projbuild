@@ -24,4 +24,12 @@ config SVARTPILEN_CAN_BITRATE
     default 250000 if SVARTPILEN_CAN_BITRATE_250K
     default 500000 if SVARTPILEN_CAN_BITRATE_500K
 
+config SVARTPILEN_CAN_LOG_12B
+    bool "Log 0x12B (lean/tilt candidate) for diagnosis"
+    default y
+    help
+        Temporary diagnostic. Logs the latest 0x12B frame at most every
+        250 ms (not per frame) so lean/tilt bytes can be checked on the
+        vehicle. Turn off once the 0x12B layout is confirmed.
+
 endmenu
