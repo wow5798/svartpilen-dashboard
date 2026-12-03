@@ -2,11 +2,14 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 
 #include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_log.h"
+#include "ble_time.h"
 #include "can_bus.h"
+#include "trip_odometer.h"
 #include "esp_lv_adapter.h"
 #include "lvgl.h"
 #include "waveshare_rgb_lcd_port.h"
@@ -57,12 +60,13 @@ static const char *TAG = "svartpilen_ui";
 #define FOOTER_LABEL_H     15
 #define FOOTER_Y           (EXAMPLE_LCD_V_RES - FOOTER_LABEL_H - 8)
 
+static lv_obj_t *clock_value;
 static lv_obj_t *can_status_label;
 static lv_obj_t *can_status_box;
 static lv_obj_t *speed_value;
 static lv_obj_t *gear_value;
 static lv_obj_t *coolant_value;
-static lv_obj_t *voltage_value;
+static lv_obj_t *ride_value;
 static lv_obj_t *throttle_value;
 static lv_obj_t *trip_value;
 static lv_obj_t *throttle_bar;
@@ -201,17 +205,17 @@ static void create_dashboard(void)
                &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_LEFT);
     make_label(screen, "701", 180, 7, 70, 36,
                &lv_font_dinish_semibold_28, C_ORANGE, LV_TEXT_ALIGN_LEFT);
-    make_label(screen, "20:58", 584, 13, 78, 30,
+    /* Clock: "--:--" until the first BLE CTS sync from the iPhone. */
+    clock_value = make_label(screen, "--:--", 584, 13, 78, 30,
                &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_RIGHT);
     can_status_box = make_box(screen, 680, 9, 104, 29, 0x087B43, 15);
     can_status_label = make_label(screen, "CAN OFFLINE", 684, 18, 96, 20,
                                   &lv_font_dinish_semibold_14, C_TEXT, LV_TEXT_ALIGN_CENTER);
-    make_separator(screen, 16, 50, 768, 1);
 
     /* RPM strip */
     make_label(screen, "ENGINE RPM", 16, 60, 220, 26,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    rpm_value = make_label(screen, "---- RPM", 600, 62, 184, 24,
+    rpm_value = make_label(screen, "---- RPM", 600, 70, 184, 24,
                             &lv_font_dinish_semibold_16, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
     create_rpm_scale(screen);
 
@@ -238,12 +242,10 @@ static void create_dashboard(void)
     make_label(right_panel, "°C", 210, 39, 38, 24,
                &lv_font_dinish_semibold_16, C_TEXT, LV_TEXT_ALIGN_LEFT);
     make_separator(right_panel, 16, 78, 226, 1);
-    make_label(right_panel, "VOLTAGE", 16, 94, 100, 22,
+    make_label(right_panel, "TODAY RIDE TIME", 16, 94, 130, 22,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    voltage_value = make_label(right_panel, "--", 94, 102, 116, 52,
+    ride_value = make_label(right_panel, "--", 94, 102, 148, 52,
                                &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_RIGHT);
-    make_label(right_panel, "V", 218, 120, 24, 22,
-               &lv_font_dinish_semibold_16, C_TEXT, LV_TEXT_ALIGN_LEFT);
 
     /* Bottom row */
     lv_obj_t *throttle_panel = make_box(screen, 8, 321, 398, 82, C_PANEL, 12);
@@ -255,7 +257,7 @@ static void create_dashboard(void)
     throttle_bar = make_box(throttle_panel, 20, 54, 1, 14, C_ORANGE, 5);
 
     lv_obj_t *trip_panel = make_box(screen, 414, 321, 378, 82, C_PANEL, 12);
-    make_label(trip_panel, "TRIP", 20, 12, 100, 24,
+    make_label(trip_panel, "TODAY DISTANCE", 20, 12, 160, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
     make_label(trip_panel, "DISTANCE", 20, 43, 112, 22,
                &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
@@ -390,11 +392,51 @@ static void can_ui_update(lv_timer_t *timer)
         lv_obj_set_width(throttle_bar, 1);
     }
 
-    /* Speed, voltage and trip distance: not defined in CAN_DATASHEET.md,
-       so always shown as not acquired. */
+    /* TODAY DISTANCE: today's distance. "--" while the wheel speed scale is not
+       calibrated, because nothing is being integrated. */
+    trip_odometer_view_t trip;
+    trip_odometer_get(&trip);
+    if (trip.calibrated) {
+        snprintf(text, sizeof(text), "%.1f", trip.km);
+        lv_label_set_text(trip_value, text);
+    } else {
+        lv_label_set_text(trip_value, "--");
+    }
+
+    /* TODAY RIDE TIME: today's engine-running time as H:MM. */
+    snprintf(text, sizeof(text), "%u:%02u",
+             (unsigned int)(trip.ride_s / 3600U),
+             (unsigned int)((trip.ride_s / 60U) % 60U));
+    lv_label_set_text(ride_value, text);
+
+    /* Speed: not defined in CAN_DATASHEET.md, so always shown as not
+       acquired. */
     lv_label_set_text(speed_value, "--");
-    lv_label_set_text(voltage_value, "--");
-    lv_label_set_text(trip_value, "--");
+}
+
+/* Runs in the LVGL task (lv_timer). Shows the system clock, which BLE CTS
+   sets and which keeps running while the iPhone is disconnected. */
+static void clock_ui_update(lv_timer_t *timer)
+{
+    (void)timer;
+    static int shown_minute = -1;
+
+    if (!ble_time_is_synced()) {
+        return;
+    }
+
+    const time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);
+    const int minute_of_day = tm.tm_hour * 60 + tm.tm_min;
+    if (minute_of_day == shown_minute) {
+        return;
+    }
+    shown_minute = minute_of_day;
+
+    char text[8];
+    snprintf(text, sizeof(text), "%02d:%02d", tm.tm_hour, tm.tm_min);
+    lv_label_set_text(clock_value, text);
 }
 
 /* Called from the CAN RX task. Must not block or touch LVGL. */
@@ -443,6 +485,7 @@ void app_main(void)
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         create_dashboard();
         lv_timer_create(can_ui_update, 100, NULL);
+        lv_timer_create(clock_ui_update, 1000, NULL);
         esp_lv_adapter_unlock();
     }
 
@@ -453,5 +496,18 @@ void app_main(void)
     if (can_result != ESP_OK) {
         ESP_LOGE(TAG, "CAN initialization failed; dashboard remains active: %s",
                  esp_err_to_name(can_result));
+    }
+
+    /* BLE: read the date and time from the iPhone's Current Time Service. */
+    esp_err_t ble_result = ble_time_start();
+    if (ble_result != ESP_OK) {
+        ESP_LOGE(TAG, "BLE time sync unavailable; clock stays at --:--: %s",
+                 esp_err_to_name(ble_result));
+    }
+
+    /* Today's distance: restored from NVS, integrated from CAN wheel speed. */
+    esp_err_t trip_result = trip_odometer_start();
+    if (trip_result != ESP_OK) {
+        ESP_LOGE(TAG, "Trip odometer unavailable: %s", esp_err_to_name(trip_result));
     }
 }

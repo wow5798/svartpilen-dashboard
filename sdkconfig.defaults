@@ -10,6 +10,13 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 # end of Serial flasher config
 
 #
+# Partition Table
+#
+# 1.5 MB app partition: NimBLE does not fit in the 1 MB default.
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+# end of Partition Table
+
+#
 # Component config
 #
 
@@ -109,4 +116,16 @@ CONFIG_LV_FONT_MONTSERRAT_24=y
 CONFIG_LV_USE_DEMO_WIDGETS=y
 # end of Demos
 # end of LVGL
+#
+# Bluetooth: NimBLE peripheral + GATT client for iPhone CTS time sync
+#
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+# GATT client depends on the Central role in ESP-IDF Kconfig; the ESP32 never connects as central.
+CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
+# CONFIG_BT_NIMBLE_ROLE_OBSERVER is not set
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+# end of Bluetooth
 # end of Component config

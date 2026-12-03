@@ -3,6 +3,9 @@ idf_component_register(
         "main.c"
         "can_bus.c"
         "can_decoder.c"
+        "ble_time.c"
+        "ble_hid.c"
+        "trip_odometer.c"
         "font_dinish_bold_88.c"
         "font_dinish_bold_96.c"
         "font_dinish_semibold_14.c"
@@ -14,7 +17,7 @@ idf_component_register(
     INCLUDE_DIRS
         "."
         "../components"
-    REQUIRES esp_driver_twai esp_app_format)
+    REQUIRES esp_driver_twai esp_app_format bt nvs_flash)
 
 idf_build_get_property(build_components BUILD_COMPONENTS)
 if("lvgl" IN_LIST build_components)
