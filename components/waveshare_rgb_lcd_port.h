@@ -4,7 +4,7 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "driver/gpio.h"
-#include "driver/i2c.h"
+#include "driver/i2c_master.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_lcd_panel_ops.h"
@@ -83,5 +83,11 @@ esp_err_t waveshare_esp32_s3_rgb_lcd_init(uint8_t frame_buffer_count,
                                           esp_lcd_touch_handle_t *touch_handle);
 
 esp_err_t waveshare_rgb_lcd_backlight_on(void);
+
+/* CH422G expander on the board I2C bus (new i2c_master driver). Each CH422G
+   command is its own 7-bit address: 0x24 system (bit0 IO_OE), 0x38 EXIO
+   output latch, 0x26 EXIO input read. Thread-safe (the bus serialises). */
+esp_err_t waveshare_ch422g_write(uint8_t cmd_addr, uint8_t value, int timeout_ms);
+esp_err_t waveshare_ch422g_read_input(uint8_t *value, int timeout_ms);
 
 #endif

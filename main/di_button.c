@@ -4,7 +4,6 @@
 #include <stdint.h>
 
 #include "ble_hid.h"
-#include "driver/i2c.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -37,14 +36,13 @@ static const char *TAG = "di_button";
 #define SAMPLE_PERIOD_MS       20
 #define DEBOUNCE_SAMPLES       3      /* 60 ms stable */
 #define LONG_PRESS_MS          700    /* held this long: previous track */
-#define I2C_TIMEOUT_TICKS      pdMS_TO_TICKS(20)
+#define I2C_TIMEOUT_MS         100
 #define TASK_STACK_SIZE        3072
 #define TASK_PRIORITY          2
 
 static esp_err_t ch422g_write(uint8_t addr, uint8_t value)
 {
-    return i2c_master_write_to_device(I2C_MASTER_NUM, addr, &value, 1,
-                                      I2C_TIMEOUT_TICKS);
+    return waveshare_ch422g_write(addr, value, I2C_TIMEOUT_MS);
 }
 
 /* Returns true and the raw EXIO0-7 levels on success. Always restores the
@@ -53,8 +51,7 @@ static bool read_exio(uint8_t *levels)
 {
     esp_err_t err = ch422g_write(CH422G_ADDR_SYSTEM, CH422G_SYSTEM_INPUT);
     if (err == ESP_OK) {
-        err = i2c_master_read_from_device(I2C_MASTER_NUM, CH422G_ADDR_INPUT,
-                                          levels, 1, I2C_TIMEOUT_TICKS);
+        err = waveshare_ch422g_read_input(levels, I2C_TIMEOUT_MS);
     }
     const esp_err_t restore1 = ch422g_write(CH422G_ADDR_SYSTEM, CH422G_SYSTEM_OUTPUT);
     const esp_err_t restore2 = ch422g_write(CH422G_ADDR_OUTPUT, CH422G_OUTPUT_STATE);

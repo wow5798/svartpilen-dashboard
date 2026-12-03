@@ -22,7 +22,7 @@ idf_component_register(
     INCLUDE_DIRS
         "."
         "../components"
-    REQUIRES esp_driver_twai esp_app_format bt nvs_flash espcoredump)
+    REQUIRES esp_driver_twai esp_driver_i2c esp_app_format bt nvs_flash espcoredump)
 
 idf_build_get_property(build_components BUILD_COMPONENTS)
 if("lvgl" IN_LIST build_components)
