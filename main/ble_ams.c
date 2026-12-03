@@ -1,9 +1,11 @@
 #include "ble_ams.h"
 
 #include <stdbool.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 
 static const char *TAG = "ble_ams";
@@ -18,9 +20,12 @@ static const ble_uuid128_t AMS_ENTITY_UPDATE_UUID = BLE_UUID128_INIT(
     0x02, 0xC1, 0x96, 0xBA, 0x92, 0xBB, 0x0C, 0x9A,
     0x1F, 0x41, 0x8D, 0x80, 0xCE, 0xAB, 0x7C, 0x2F);
 
-#define AMS_ENTITY_TRACK       2
-#define AMS_TRACK_ATTR_TITLE   2
-#define AMS_FLAG_TRUNCATED     0x01
+#define AMS_ENTITY_PLAYER          0
+#define AMS_PLAYER_ATTR_PLAYBACK   1   /* "state,rate,elapsed" */
+#define AMS_ENTITY_TRACK           2
+#define AMS_TRACK_ATTR_TITLE       2
+#define AMS_TRACK_ATTR_DURATION    3   /* seconds, decimal string */
+#define AMS_FLAG_TRUNCATED         0x01
 
 #define TITLE_MAX              160   /* bytes, UTF-8, incl. terminator */
 
@@ -31,6 +36,15 @@ static uint16_t s_entity_update_handle;   /* 0 = not found */
 static char s_title[TITLE_MAX];
 static uint32_t s_title_seq;
 static portMUX_TYPE s_title_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* Playback position. iOS sends PlaybackInfo only on play/pause/seek/track
+   change; between updates the position is extrapolated from the elapsed
+   time and rate at the last update. Guarded by s_title_mux. */
+static float s_duration_s = -1.0f;    /* < 0: unknown */
+static float s_elapsed_s;             /* at s_base_us */
+static float s_rate;                  /* 0 when paused */
+static int64_t s_base_us;
+static bool s_have_playback;
 
 static void set_title(const char *text, size_t len)
 {
@@ -47,6 +61,86 @@ static void set_title(const char *text, size_t len)
         s_title_seq++;
     }
     portEXIT_CRITICAL(&s_title_mux);
+}
+
+bool ble_ams_get_remaining(int *seconds)
+{
+    /* Only plain copies under the spinlock; the float math runs outside. */
+    portENTER_CRITICAL(&s_title_mux);
+    const bool have = s_title[0] != '\0' && s_have_playback;
+    const float duration = s_duration_s;
+    const float elapsed_base = s_elapsed_s;
+    const float rate = s_rate;
+    const int64_t base_us = s_base_us;
+    portEXIT_CRITICAL(&s_title_mux);
+
+    if (!have || duration <= 0.0f) {
+        return false;
+    }
+    const float elapsed = elapsed_base +
+        rate * (float)(esp_timer_get_time() - base_us) / 1e6f;
+    float remaining = duration - elapsed;
+    if (remaining < 0.0f) {
+        remaining = 0.0f;
+    }
+    if (seconds != NULL) {
+        *seconds = (int)(remaining + 0.5f);
+    }
+    return true;
+}
+
+/* Copies an AMS value (bytes after the 3-byte header) as a C string. */
+static void value_cstr(const uint8_t *value, size_t len, char *out, size_t size)
+{
+    if (len > size - 1) {
+        len = size - 1;
+    }
+    memcpy(out, value, len);
+    out[len] = '\0';
+}
+
+static void on_duration(const uint8_t *value, size_t len)
+{
+    char text[24];
+    value_cstr(value, len, text, sizeof(text));
+    const float duration = (text[0] != '\0') ? strtof(text, NULL) : -1.0f;
+    portENTER_CRITICAL(&s_title_mux);
+    s_duration_s = duration;
+    portEXIT_CRITICAL(&s_title_mux);
+    ESP_LOGI(TAG, "Duration: %s s", text);
+}
+
+/* PlaybackInfo: "state,rate,elapsed" (state 0 paused, 1 playing, ...). */
+static void on_playback_info(const uint8_t *value, size_t len)
+{
+    char text[48];
+    value_cstr(value, len, text, sizeof(text));
+    char *p = text;
+    const long state = strtol(p, &p, 10);
+    float rate = 0.0f;
+    float elapsed = 0.0f;
+    bool ok = false;
+    if (*p == ',') {
+        rate = strtof(p + 1, &p);
+        if (*p == ',') {
+            elapsed = strtof(p + 1, NULL);
+            ok = true;
+        }
+    }
+    if (!ok) {
+        ESP_LOGW(TAG, "PlaybackInfo not parsed: \"%s\"", text);
+        return;
+    }
+    portENTER_CRITICAL(&s_title_mux);
+    s_elapsed_s = elapsed;
+    s_rate = (state == 0) ? 0.0f : rate;
+    s_base_us = esp_timer_get_time();
+    s_have_playback = true;
+    portEXIT_CRITICAL(&s_title_mux);
+    /* Integer formatting: float printf needs much more stack in the NimBLE
+       host task. */
+    ESP_LOGI(TAG, "Playback: state=%ld rate=%d%% elapsed=%d ms", state,
+             (int)(rate * 100.0f), (int)(elapsed * 1000.0f));
 }
 
 uint32_t ble_ams_get_title(char *buf, size_t size)
@@ -94,6 +188,14 @@ void ble_ams_on_notify(uint16_t attr_handle, struct os_mbuf *om)
     if ((rc != 0 && rc != BLE_HS_EMSGSIZE) || len < 3) {
         return;
     }
+    if (data[0] == AMS_ENTITY_TRACK && data[1] == AMS_TRACK_ATTR_DURATION) {
+        on_duration(&data[3], len - 3);
+        return;
+    }
+    if (data[0] == AMS_ENTITY_PLAYER && data[1] == AMS_PLAYER_ATTR_PLAYBACK) {
+        on_playback_info(&data[3], len - 3);
+        return;
+    }
     if (data[0] != AMS_ENTITY_TRACK || data[1] != AMS_TRACK_ATTR_TITLE) {
         return;
     }
@@ -121,18 +223,44 @@ void ble_ams_on_disconnect(void)
 {
     s_entity_update_handle = 0;
     set_title("", 0);
+    portENTER_CRITICAL(&s_title_mux);
+    s_duration_s = -1.0f;
+    s_have_playback = false;
+    portEXIT_CRITICAL(&s_title_mux);
 }
 
-static int on_register_written(uint16_t conn_handle, const struct ble_gatt_error *error,
+static int on_track_registered(uint16_t conn_handle, const struct ble_gatt_error *error,
                                struct ble_gatt_attr *attr, void *arg)
 {
     (void)conn_handle;
     (void)attr;
     (void)arg;
     if (error->status == 0) {
-        ESP_LOGI(TAG, "Registered for track title updates");
+        ESP_LOGI(TAG, "Registered for track title / duration updates");
     } else {
-        ESP_LOGW(TAG, "Track title register failed: status=%d", error->status);
+        ESP_LOGW(TAG, "Track register failed: status=%d", error->status);
+    }
+    return 0;
+}
+
+/* Player registered: then Track / Title + Duration (one write per entity,
+   one GATT procedure at a time). */
+static int on_player_registered(uint16_t conn_handle, const struct ble_gatt_error *error,
+                                struct ble_gatt_attr *attr, void *arg)
+{
+    (void)attr;
+    (void)arg;
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "Player register failed: status=%d", error->status);
+    }
+    static const uint8_t command[] = {
+        AMS_ENTITY_TRACK, AMS_TRACK_ATTR_TITLE, AMS_TRACK_ATTR_DURATION
+    };
+    const int rc = ble_gattc_write_flat(conn_handle, s_entity_update_handle,
+                                        command, sizeof(command),
+                                        on_track_registered, NULL);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Entity Update write (track) failed: rc=%d", rc);
     }
     return 0;
 }
@@ -146,14 +274,14 @@ static int on_cccd_written(uint16_t conn_handle, const struct ble_gatt_error *er
         ESP_LOGW(TAG, "Entity Update subscribe failed: status=%d", error->status);
         return 0;
     }
-    /* Ask for Track / Title. iOS then notifies the current title and every
-       change. */
-    static const uint8_t command[] = { AMS_ENTITY_TRACK, AMS_TRACK_ATTR_TITLE };
+    /* Ask for Player / PlaybackInfo first, then Track / Title + Duration.
+       iOS notifies the current values and every change. */
+    static const uint8_t command[] = { AMS_ENTITY_PLAYER, AMS_PLAYER_ATTR_PLAYBACK };
     const int rc = ble_gattc_write_flat(conn_handle, s_entity_update_handle,
                                         command, sizeof(command),
-                                        on_register_written, NULL);
+                                        on_player_registered, NULL);
     if (rc != 0) {
-        ESP_LOGW(TAG, "Entity Update write failed: rc=%d", rc);
+        ESP_LOGW(TAG, "Entity Update write (player) failed: rc=%d", rc);
     }
     return 0;
 }

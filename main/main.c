@@ -81,6 +81,7 @@ static const char *TAG = "svartpilen_ui";
 static lv_obj_t *clock_value;
 static lv_obj_t *title_value;
 static lv_obj_t *title_icon;
+static lv_obj_t *title_remaining;
 static lv_obj_t *can_status_label;
 static lv_obj_t *can_status_box;
 static lv_obj_t *speed_value;
@@ -297,14 +298,17 @@ static void create_dashboard(void)
        y=403) and the footer (text from y=457): 26 px line centred at y=430.
        A fixed music icon (LVGL LV_SYMBOL_AUDIO, Montserrat 24, 24 px wide)
        sits at x=16; the title starts 8 px to its right and scrolls inside
-       x=48..784 when too long. Both fonts put the baseline 22 px below the
+       x=48..672 when too long. The remaining time ("-3:21", up to
+       "-1:23:45" = 96 px) is right-aligned at x=784, 12 px after the title. Both fonts put the baseline 22 px below the
        label top, so the same y aligns them. Hidden when nothing is playing. */
     title_icon = make_label(screen, LV_SYMBOL_AUDIO, 16, 417, 24, 27,
                             &lv_font_montserrat_24, C_GREEN, LV_TEXT_ALIGN_LEFT);
     lv_obj_set_hidden(title_icon, true);
-    title_value = make_label(screen, "", 48, 417, 736, 26,
+    title_value = make_label(screen, "", 48, 417, 624, 26,
                              &lv_font_jp_title_24, C_GREEN, LV_TEXT_ALIGN_LEFT);
     lv_label_set_long_mode(title_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    title_remaining = make_label(screen, "", 684, 417, 100, 26,
+                                 &lv_font_jp_title_24, C_GREEN, LV_TEXT_ALIGN_RIGHT);
 
     /* Footer: no separator line; labels sit at the bottom edge of the screen. */
     make_label(screen, "HUSQVARNA / 701", 16, FOOTER_Y, 280, FOOTER_LABEL_H,
@@ -469,6 +473,24 @@ static void clock_ui_update(lv_timer_t *timer)
         shown_title_seq = title_seq;
         lv_label_set_text(title_value, title);
         lv_obj_set_hidden(title_icon, title[0] == '\0');
+    }
+
+    /* Remaining time of the track, right end of the title row. */
+    static int shown_remaining = -2;
+    int remaining = -1;
+    if (!ble_ams_get_remaining(&remaining)) {
+        remaining = -1;
+    }
+    if (remaining != shown_remaining) {
+        shown_remaining = remaining;
+        char text[16] = "";
+        if (remaining >= 3600) {
+            snprintf(text, sizeof(text), "-%d:%02d:%02d", remaining / 3600,
+                     (remaining / 60) % 60, remaining % 60);
+        } else if (remaining >= 0) {
+            snprintf(text, sizeof(text), "-%d:%02d", remaining / 60, remaining % 60);
+        }
+        lv_label_set_text(title_remaining, text);
     }
 
     if (!ble_time_is_synced()) {

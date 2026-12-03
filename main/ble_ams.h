@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -11,8 +12,8 @@
  * the bonded, encrypted link that ble_time.c already holds.
  *
  * Flow per connection: discover AMS, find Entity Update, enable its
- * notifications, then register for Track / Title. Each title change arrives
- * as an Entity Update notification.
+ * notifications, then register for Player / PlaybackInfo and Track / Title +
+ * Duration. Each change arrives as an Entity Update notification.
  */
 
 /* Starts the AMS discovery chain on an encrypted connection. Call when no
@@ -24,6 +25,11 @@ void ble_ams_on_notify(uint16_t attr_handle, struct os_mbuf *om);
 
 /* Forwarded from BLE_GAP_EVENT_DISCONNECT: clears the title. */
 void ble_ams_on_disconnect(void);
+
+/* Remaining time of the current track in whole seconds, extrapolated
+   between iOS playback updates (stops while paused). False when there is no
+   title, duration or playback info. Thread-safe. */
+bool ble_ams_get_remaining(int *seconds);
 
 /* Copies the current title (UTF-8, "" when none) and returns a counter that
    changes whenever the title changes. Thread-safe. */
