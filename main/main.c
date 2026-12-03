@@ -16,6 +16,8 @@
 
 LV_FONT_DECLARE(lv_font_dinish_bold_88);
 LV_FONT_DECLARE(lv_font_dinish_bold_96);
+/* Digits, "-", "N" and space only (SPEED / GEAR values). */
+LV_FONT_DECLARE(lv_font_dinish_bold_112);
 LV_FONT_DECLARE(lv_font_dinish_semibold_14);
 LV_FONT_DECLARE(lv_font_dinish_semibold_16);
 LV_FONT_DECLARE(lv_font_dinish_semibold_20);
@@ -56,6 +58,11 @@ static const char *TAG = "svartpilen_ui";
 /* Bottom row: THROTTLE panel 458 px, TODAY DISTANCE panel 318 px, 8 px gap.
    Inner content keeps 20 px left/right margins. */
 #define THROTTLE_PANEL_W   458
+
+/* SPEED / GEAR values (lv_font_dinish_bold_112: line height 81, baseline 2
+   from the bottom). Label top 57 puts the baseline at y=136 in the panel. */
+#define BIG_VALUE_H        81
+#define BIG_VALUE_Y        (136 - (BIG_VALUE_H - 2))
 #define TRIP_PANEL_X       (8 + THROTTLE_PANEL_W + 8)
 #define TRIP_PANEL_W       318
 #define THROTTLE_BAR_W     (THROTTLE_PANEL_W - 40)
@@ -228,16 +235,20 @@ static void create_dashboard(void)
     lv_obj_t *speed_panel = make_box(screen, 8, 151, 322, 160, C_PANEL, 12);
     make_label(speed_panel, "SPEED", 20, 12, 150, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    speed_value = make_label(speed_panel, "--", 12, 52, 270, 124,
-                             &lv_font_dinish_bold_96, C_TEXT, LV_TEXT_ALIGN_CENTER);
-    make_label(speed_panel, "km/h", 222, 120, 84, 26,
+    /* "km/h" (45 px wide) ends 20 px before the panel's right edge (x=302),
+       matching the 20 px left margin of the title. The 112 px value
+       (baseline y=136, same as "km/h") is centred in x=63..265 so the widest
+       3 digits (172 px) end at x=250, 7 px before "km/h" (x=257). */
+    speed_value = make_label(speed_panel, "--", 63, BIG_VALUE_Y, 202, BIG_VALUE_H,
+                             &lv_font_dinish_bold_112, C_TEXT, LV_TEXT_ALIGN_CENTER);
+    make_label(speed_panel, "km/h", 257, 120, 50, 26,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
 
     lv_obj_t *gear_panel = make_box(screen, 338, 151, 188, 160, C_PANEL, 12);
     make_label(gear_panel, "GEAR", 12, 12, 164, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_CENTER);
-    gear_value = make_label(gear_panel, "4", 12, 55, 164, 132,
-                            &lv_font_dinish_bold_96, C_ORANGE, LV_TEXT_ALIGN_CENTER);
+    gear_value = make_label(gear_panel, "4", 12, BIG_VALUE_Y, 164, BIG_VALUE_H,
+                            &lv_font_dinish_bold_112, C_ORANGE, LV_TEXT_ALIGN_CENTER);
 
     lv_obj_t *right_panel = make_box(screen, 534, 151, 258, 160, C_PANEL, 12);
     make_label(right_panel, "COOLANT", 16, 16, 110, 22,

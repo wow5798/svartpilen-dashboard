@@ -8,6 +8,7 @@ idf_component_register(
         "trip_odometer.c"
         "font_dinish_bold_88.c"
         "font_dinish_bold_96.c"
+        "font_dinish_bold_112.c"
         "font_dinish_semibold_14.c"
         "font_dinish_semibold_16.c"
         "font_dinish_semibold_20.c"
