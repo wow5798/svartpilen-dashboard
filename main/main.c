@@ -53,7 +53,12 @@ static const char *TAG = "svartpilen_ui";
 #define THROTTLE_TIMEOUT_MS 300U  /* 0x120 D2 */
 
 #define THROTTLE_RAW_MAX   255U
-#define THROTTLE_BAR_W     358
+/* Bottom row: THROTTLE panel 458 px, TODAY DISTANCE panel 318 px, 8 px gap.
+   Inner content keeps 20 px left/right margins. */
+#define THROTTLE_PANEL_W   458
+#define TRIP_PANEL_X       (8 + THROTTLE_PANEL_W + 8)
+#define TRIP_PANEL_W       318
+#define THROTTLE_BAR_W     (THROTTLE_PANEL_W - 40)
 
 /* Footer labels: height = font line height (15 px) so the text bottom sits
    8 px above the bottom of the 480 px screen, matching the header top margin. */
@@ -242,28 +247,31 @@ static void create_dashboard(void)
     make_label(right_panel, "°C", 210, 39, 38, 24,
                &lv_font_dinish_semibold_16, C_TEXT, LV_TEXT_ALIGN_LEFT);
     make_separator(right_panel, 16, 78, 226, 1);
-    make_label(right_panel, "TODAY RIDE TIME", 16, 94, 130, 22,
+    make_label(right_panel, "RIDE TIME", 16, 94, 100, 22,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
     ride_value = make_label(right_panel, "--", 94, 102, 148, 52,
                                &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_RIGHT);
 
     /* Bottom row */
-    lv_obj_t *throttle_panel = make_box(screen, 8, 321, 398, 82, C_PANEL, 12);
-    make_label(throttle_panel, "THROTTLE RAW", 20, 12, 180, 24,
+    lv_obj_t *throttle_panel = make_box(screen, 8, 321, THROTTLE_PANEL_W, 82, C_PANEL, 12);
+    make_label(throttle_panel, "THROTTLE", 20, 12, 180, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    throttle_value = make_label(throttle_panel, "---/255", 240, 8, 138, 36,
+    throttle_value = make_label(throttle_panel, "---/255", THROTTLE_PANEL_W - 20 - 138, 8, 138, 36,
                                 &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_RIGHT);
     make_box(throttle_panel, 20, 54, THROTTLE_BAR_W, 14, C_BAR_OFF, 5);
     throttle_bar = make_box(throttle_panel, 20, 54, 1, 14, C_ORANGE, 5);
 
-    lv_obj_t *trip_panel = make_box(screen, 414, 321, 378, 82, C_PANEL, 12);
-    make_label(trip_panel, "TODAY DISTANCE", 20, 12, 160, 24,
+    lv_obj_t *trip_panel = make_box(screen, TRIP_PANEL_X, 321, TRIP_PANEL_W, 82,
+                                    C_PANEL, 12);
+    make_label(trip_panel, "DISTANCE", 20, 12, 100, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    make_label(trip_panel, "DISTANCE", 20, 43, 112, 22,
-               &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    trip_value = make_label(trip_panel, "--", 122, 22, 178, 62,
+    /* "km" (26 px wide) ends 20 px before the panel's right edge, matching
+       the 20 px left margin of the title; the value is right-aligned 6 px
+       before "km". */
+    trip_value = make_label(trip_panel, "--", TRIP_PANEL_W - 20 - 26 - 6 - 178, 22,
+                            178, 62,
                             &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_RIGHT);
-    make_label(trip_panel, "km", 306, 37, 54, 26,
+    make_label(trip_panel, "km", TRIP_PANEL_W - 20 - 26, 37, 30, 26,
                &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
 
     /* Footer: no separator line; labels sit at the bottom edge of the screen. */
@@ -392,7 +400,7 @@ static void can_ui_update(lv_timer_t *timer)
         lv_obj_set_width(throttle_bar, 1);
     }
 
-    /* TODAY DISTANCE: today's distance. "--" while the wheel speed scale is not
+    /* DISTANCE: today's distance. "--" while the wheel speed scale is not
        calibrated, because nothing is being integrated. */
     trip_odometer_view_t trip;
     trip_odometer_get(&trip);
@@ -403,7 +411,7 @@ static void can_ui_update(lv_timer_t *timer)
         lv_label_set_text(trip_value, "--");
     }
 
-    /* TODAY RIDE TIME: today's engine-running time as H:MM. */
+    /* RIDE TIME: today's engine-running time as H:MM. */
     snprintf(text, sizeof(text), "%u:%02u",
              (unsigned int)(trip.ride_s / 3600U),
              (unsigned int)((trip.ride_s / 60U) % 60U));
