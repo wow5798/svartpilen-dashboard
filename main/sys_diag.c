@@ -1,12 +1,17 @@
 #include "sys_diag.h"
 
 #include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
 
+#include "esp_core_dump.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
 
 static const char *TAG = "sys_diag";
 
@@ -54,15 +59,83 @@ static void diag_task(void *argument)
     }
 }
 
+static bool is_abnormal(esp_reset_reason_t reason)
+{
+    return reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
+           reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT ||
+           reason == ESP_RST_BROWNOUT;
+}
+
+/* Keeps a count and the latest abnormal reset in NVS, so it survives the
+   reset that opening the serial port causes. */
+static void record_reset(esp_reset_reason_t reason)
+{
+    esp_err_t err = nvs_flash_init();   /* second init elsewhere is a no-op */
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "NVS unavailable: %s", esp_err_to_name(err));
+        return;
+    }
+    nvs_handle_t handle;
+    if (nvs_open("diag", NVS_READWRITE, &handle) != ESP_OK) {
+        return;
+    }
+    uint32_t count = 0;
+    uint8_t last = 0;
+    nvs_get_u32(handle, "abn_cnt", &count);
+    nvs_get_u8(handle, "abn_last", &last);
+    if (is_abnormal(reason)) {
+        count++;
+        last = (uint8_t)reason;
+        nvs_set_u32(handle, "abn_cnt", count);
+        nvs_set_u8(handle, "abn_last", last);
+        nvs_commit(handle);
+    }
+    nvs_close(handle);
+    if (count > 0) {
+        ESP_LOGW(TAG, "Abnormal resets recorded: %" PRIu32 " (latest: %s)",
+                 count, reset_reason_name((esp_reset_reason_t)last));
+    }
+}
+
+/* If the last crash left a core dump in flash, log its summary: task, PC,
+   exception cause/address and the backtrace (decode with addr2line or
+   "idf.py coredump-info"). The dump is kept until erased. */
+static void log_core_dump(void)
+{
+    if (esp_core_dump_image_check() != ESP_OK) {
+        return;
+    }
+    esp_core_dump_summary_t *summary = malloc(sizeof(*summary));
+    if (summary == NULL) {
+        return;
+    }
+    if (esp_core_dump_get_summary(summary) == ESP_OK) {
+        char bt[16 * 11 + 1];
+        size_t pos = 0;
+        for (uint32_t i = 0; i < summary->exc_bt_info.depth && i < 16; i++) {
+            pos += snprintf(&bt[pos], sizeof(bt) - pos, " 0x%08" PRIx32,
+                            summary->exc_bt_info.bt[i]);
+        }
+        bt[pos] = '\0';
+        ESP_LOGE(TAG, "Core dump in flash: task=%s pc=0x%08" PRIx32
+                 " exccause=%" PRIu32 " excvaddr=0x%08" PRIx32 " elf=%.8s%s",
+                 summary->exc_task, summary->exc_pc, summary->ex_info.exc_cause,
+                 summary->ex_info.exc_vaddr, (const char *)summary->app_elf_sha256,
+                 summary->exc_bt_info.corrupted ? " (backtrace corrupted)" : "");
+        ESP_LOGE(TAG, "Core dump backtrace:%s", bt);
+    }
+    free(summary);
+}
+
 void sys_diag_start(void)
 {
     const esp_reset_reason_t reason = esp_reset_reason();
-    if (reason == ESP_RST_PANIC || reason == ESP_RST_INT_WDT ||
-        reason == ESP_RST_TASK_WDT || reason == ESP_RST_WDT ||
-        reason == ESP_RST_BROWNOUT) {
+    if (is_abnormal(reason)) {
         ESP_LOGE(TAG, "Last reset: %s", reset_reason_name(reason));
     } else {
         ESP_LOGI(TAG, "Last reset: %s", reset_reason_name(reason));
     }
+    record_reset(reason);
+    log_core_dump();
     xTaskCreate(diag_task, "sys_diag", DIAG_STACK_SIZE, NULL, DIAG_PRIORITY, NULL);
 }

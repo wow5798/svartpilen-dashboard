@@ -19,6 +19,12 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # end of Partition Table
 
 #
+# Core dump: saved to the "coredump" partition on a crash
+#
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+# end of Core dump
+
+#
 # Component config
 #
 
