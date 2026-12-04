@@ -623,15 +623,22 @@ static void create_unknown_screen(void)
                                 LV_PART_MAIN);
     lv_obj_center(reset_label);
 
-    /* Column header; alignment is approximate (proportional font). */
-    make_label(screen, "ID     D   CUR  MIN  MAX  RNG   CHG", 16, 38, 500,
-               18, &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    /* Two columns of 21 rows. Column headers; alignment is approximate
+       (proportional font). */
+    for (int col = 0; col < 2; col++) {
+        make_label(screen, "ID  D  CUR MIN MAX RNG  CHG", 16 + col * 392,
+                   38, 376, 18, &lv_font_dinish_semibold_14, C_MUTED,
+                   LV_TEXT_ALIGN_LEFT);
+    }
     for (int i = 0; i < CAN_UNKNOWN_TRACKED_COUNT; i++) {
-        unknown_rows[i] = make_label(screen, "", 16, 58 + i * 20, 768, 19,
-                                     &lv_font_dinish_semibold_16, C_TEXT,
+        const int col = i / 21;
+        const int row = i % 21;
+        unknown_rows[i] = make_label(screen, "", 16 + col * 392,
+                                     54 + row * 17, 376, 16,
+                                     &lv_font_dinish_semibold_14, C_TEXT,
                                      LV_TEXT_ALIGN_LEFT);
     }
-    unknown_other_label = make_label(screen, "", 16, 424, 768, 48,
+    unknown_other_label = make_label(screen, "", 16, 428, 768, 44,
                                      &lv_font_dinish_semibold_14, C_MUTED,
                                      LV_TEXT_ALIGN_LEFT);
 
@@ -675,15 +682,14 @@ static void unknown_ui_update(lv_timer_t *timer)
         const can_unknown_byte_t *byte = &view.bytes[i];
         char row[64];
         if (byte->seen) {
-            snprintf(row, sizeof(row),
-                     "%03X  D%u   %02X   %02X   %02X   %02X   %u",
+            snprintf(row, sizeof(row), "%03X D%u %02X %02X %02X %02X %u",
                      (unsigned int)byte->id, (unsigned int)byte->index,
                      (unsigned int)byte->cur, (unsigned int)byte->min,
                      (unsigned int)byte->max,
                      (unsigned int)(byte->max - byte->min),
                      (unsigned int)byte->changes);
         } else {
-            snprintf(row, sizeof(row), "%03X  D%u   --   --   --   --   0",
+            snprintf(row, sizeof(row), "%03X D%u -- -- -- -- 0",
                      (unsigned int)byte->id, (unsigned int)byte->index);
         }
         if (strcmp(row, unknown_row_cache[i]) != 0) {

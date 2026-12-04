@@ -20,16 +20,22 @@ typedef struct {
     uint8_t index;
 } track_def_t;
 
-/* The bytes CAN_DATASHEET.md does not (fully) decode. 0x120 D3/D4 and
-   0x12A D0/D1, 0x450 D2, 0x540 D4 are partly decoded; their remaining
-   bits are still unknown, so the whole byte is tracked. */
+/* Every byte the decoder does not fully consume, in display order
+   (the screen fills column 1 with the first half, column 2 with the
+   rest). Partly decoded bytes are tracked whole. */
 static const track_def_t TRACKED[CAN_UNKNOWN_TRACKED_COUNT] = {
-    {0x120, 3}, {0x120, 4}, {0x120, 5}, {0x120, 6},
-    {0x129, 1}, {0x129, 2}, {0x129, 3}, {0x129, 4}, {0x129, 5}, {0x129, 6},
-    {0x12A, 0}, {0x12A, 1}, {0x12A, 3},
+    {0x120, 3}, {0x120, 4}, {0x120, 5}, {0x120, 6}, {0x120, 7},
+    {0x129, 1}, {0x129, 2}, {0x129, 3}, {0x129, 4}, {0x129, 5},
+    {0x129, 6}, {0x129, 7},
+    {0x12A, 0}, {0x12A, 1}, {0x12A, 2}, {0x12A, 3}, {0x12A, 4},
+    {0x12A, 5}, {0x12A, 6}, {0x12A, 7},
     {0x12B, 4},
-    {0x450, 2}, {0x450, 4},
-    {0x540, 3}, {0x540, 4},
+    {0x290, 2}, {0x290, 3}, {0x290, 4}, {0x290, 5}, {0x290, 6},
+    {0x290, 7},
+    {0x450, 0}, {0x450, 1}, {0x450, 2}, {0x450, 3}, {0x450, 4},
+    {0x450, 5}, {0x450, 6}, {0x450, 7},
+    {0x540, 0}, {0x540, 1}, {0x540, 3}, {0x540, 4}, {0x540, 5},
+    {0x540, 6}, {0x540, 7},
 };
 
 static const uint16_t KNOWN_IDS[] = {

@@ -8,23 +8,29 @@
 /*
  * Unknown-byte tracker for on-bike CAN exploration.
  *
- * Watches the bytes of the seven known frames that CAN_DATASHEET.md does
- * not fully decode (the partly decoded bytes are included on purpose:
- * their undecoded bits are what this screen is for), and keeps CUR /
- * MIN / MAX / change count for each. Frames with any other ID are
- * counted in the "other IDs" list, which is where a dash-originated
- * frame (for example a fuel level broadcast, if one exists) would show
- * up.
+ * Watches every byte of the seven known frames that the decoder does
+ * not fully consume (42 of 56 bytes), and keeps CUR / MIN / MAX / change
+ * count for each. Partly decoded bytes are tracked whole: their
+ * undecoded bits are what this screen is for. Bytes asserted "always 0"
+ * in the Enduro-based source are tracked too: that was never verified
+ * on the Svartpilen, and 0x540 is multiplexed on this bike, so its
+ * D0 / D1 / D5-D7 are genuinely unexamined. The only bytes not tracked
+ * are the fully decoded ones (0x120 D0-D2, 0x129 D0, 0x12B D0-D3 and
+ * D5-D7, 0x290 D0-D1, 0x540 D2). Note the D7 bytes of 0x120 / 0x129 are
+ * known cycling counters: their rows change constantly by design.
+ *
+ * Frames with any other ID are counted in the "other IDs" list, which
+ * is where a dash-originated frame (for example a fuel level broadcast,
+ * if one exists) would show up.
  *
  * Fed by the can_bus frame observer, so every received frame is counted
  * at full bus rate, not at the UI refresh rate. MIN/MAX reset on
  * can_unknown_reset(), and automatically after 10 s of CAN silence
- * (end of a ride leg). The D7 bytes of 0x120 / 0x129 are known cycling
- * counters and are not tracked.
+ * (end of a ride leg).
  */
 esp_err_t can_unknown_start(void);
 
-#define CAN_UNKNOWN_TRACKED_COUNT 18
+#define CAN_UNKNOWN_TRACKED_COUNT 42
 #define CAN_UNKNOWN_OTHER_MAX     16
 
 typedef struct {

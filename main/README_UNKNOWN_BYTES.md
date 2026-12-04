@@ -13,10 +13,19 @@ codebase (this replaces the earlier Arduino sketch of the same idea).
 
 ## What it shows
 
-- The 18 bytes of the known frames that CAN_DATASHEET.md does not
-  fully decode: 0x120 D3-D6, 0x129 D1-D6, 0x12A D0/D1/D3, 0x12B D4,
-  0x450 D2/D4, 0x540 D3/D4. Partly decoded bytes are tracked whole,
-  because their undecoded bits are the point.
+- Every byte of the known frames that the decoder does not fully
+  consume: 42 of the 56 bytes, in two columns of 21 rows. Partly
+  decoded bytes are tracked whole, because their undecoded bits are
+  the point. Bytes the Enduro-based source asserts are "always 0"
+  (0x12A D2/D4-D7, 0x290 D2-D7, 0x450 D0/D1/D3/D5-D7, 0x540 D5) are
+  tracked as well: that was never verified on the Svartpilen, and
+  0x540 is multiplexed on this bike, so D0 / D1 / D6 / D7 of 0x540
+  are genuinely unexamined here. Not tracked, because the decoder
+  fully consumes them: 0x120 D0-D2, 0x129 D0, 0x12B D0-D3 and D5-D7,
+  0x290 D0-D1, 0x540 D2.
+- The D7 bytes of 0x120 / 0x129 are known cycling counters
+  (30, 50, 70... and 20, 40, 60...): their rows change constantly
+  and their CHG counts grow at frame rate. That is expected.
 - Per byte: CUR / MIN / MAX / RNG (MAX-MIN) / CHG (change count), all
   in hex except CHG. A row's text flashes orange for 1.5 s after its
   byte changes.
@@ -24,8 +33,6 @@ codebase (this replaces the earlier Arduino sketch of the same idea).
 - Footer `OTHER IDS`: every frame ID outside the known seven, with its
   frame count. A dash-originated broadcast (for example a fuel level
   frame, if the Svartpilen dash sends one) would appear here.
-- The D7 bytes of 0x120 / 0x129 are known cycling counters and are not
-  tracked.
 
 ## How it works
 
