@@ -8,6 +8,7 @@ idf_component_register(
         "ble_ams.c"
         "ble_ancs.c"
         "di_button.c"
+        "fuel_gauge.c"
         "sys_diag.c"
         "trip_odometer.c"
         "font_dinish_bold_88.c"

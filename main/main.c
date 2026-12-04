@@ -11,6 +11,7 @@
 #include "ble_time.h"
 #include "can_bus.h"
 #include "di_button.h"
+#include "fuel_gauge.h"
 #include "sys_diag.h"
 #include "trip_odometer.h"
 #include "esp_lv_adapter.h"
@@ -93,6 +94,20 @@ static lv_obj_t *throttle_value;
 static lv_obj_t *trip_value;
 static lv_obj_t *throttle_bar;
 static lv_obj_t *rpm_segments[RPM_SEGMENT_COUNT];
+
+/* Virtual fuel gauge (header cluster + refuel overlay). */
+#define FUEL_SEGMENT_COUNT 10
+#define FUEL_HOLD_MS       1500U  /* press-and-hold that opens the overlay */
+static lv_obj_t *fuel_segments[FUEL_SEGMENT_COUNT];
+static lv_obj_t *fuel_value;
+static int fuel_lit_count = -1;
+static int fuel_color_class = -1;
+static int fuel_tenths = -1;
+static lv_obj_t *fuel_overlay;
+static lv_obj_t *fuel_est_value;
+static lv_obj_t *fuel_added_value;
+static float fuel_added_shown;
+static uint32_t fuel_press_ms;
 static lv_obj_t *rpm_value;
 static int rpm_lit_count = -1;
 
@@ -213,6 +228,170 @@ static void set_rpm_bar(bool valid, uint32_t rpm)
     rpm_lit_count = lit;
 }
 
+/* Fuel segments: green above half a tank, yellow above a quarter, red
+   below. Recolored only when the lit count or the colour class changes. */
+static void set_fuel_display(const fuel_gauge_view_t *fuel)
+{
+    int lit = 0;
+    int color_class = 0;
+    uint32_t lit_color = C_GREEN;
+    if (fuel->valid && fuel->capacity_l > 0.0f) {
+        const float frac = fuel->remaining_l / fuel->capacity_l;
+        lit = (int)(frac * FUEL_SEGMENT_COUNT + 0.5f);
+        if (lit < 0) {
+            lit = 0;
+        }
+        if (lit > FUEL_SEGMENT_COUNT) {
+            lit = FUEL_SEGMENT_COUNT;
+        }
+        color_class = frac > 0.5f ? 0 : (frac > 0.25f ? 1 : 2);
+        lit_color = color_class == 0 ? C_GREEN
+                                     : (color_class == 1 ? C_YELLOW : C_RED);
+    }
+    if (lit != fuel_lit_count || color_class != fuel_color_class) {
+        for (int i = 0; i < FUEL_SEGMENT_COUNT; i++) {
+            lv_obj_set_style_bg_color(
+                fuel_segments[i],
+                lv_color_hex(i < lit ? lit_color : C_BAR_OFF), LV_PART_MAIN);
+        }
+        fuel_lit_count = lit;
+        fuel_color_class = color_class;
+    }
+
+    const int tenths =
+        fuel->valid ? (int)(fuel->remaining_l * 10.0f + 0.5f) : -1;
+    if (tenths != fuel_tenths) {
+        char text[12];
+        if (tenths >= 0) {
+            snprintf(text, sizeof(text), "%d.%dL", tenths / 10, tenths % 10);
+        } else {
+            snprintf(text, sizeof(text), "--.-L");
+        }
+        lv_label_set_text(fuel_value, text);
+        lv_obj_set_style_text_color(
+            fuel_value,
+            lv_color_hex(fuel->valid && fuel->low ? C_RED : C_TEXT),
+            LV_PART_MAIN);
+        fuel_tenths = tenths;
+    }
+}
+
+static void fuel_overlay_refresh(void)
+{
+    fuel_gauge_view_t fuel;
+    fuel_gauge_get(&fuel);
+    char text[16];
+    snprintf(text, sizeof(text), "%.1f L", (double)fuel.consumed_l);
+    lv_label_set_text(fuel_est_value, text);
+    snprintf(text, sizeof(text), "%.1f L", (double)fuel_added_shown);
+    lv_label_set_text(fuel_added_value, text);
+}
+
+enum {
+    FUEL_BTN_MINUS = 1,
+    FUEL_BTN_PLUS,
+    FUEL_BTN_SET,
+    FUEL_BTN_CANCEL,
+};
+
+static void fuel_overlay_event(lv_event_t *event)
+{
+    if (lv_event_get_code(event) != LV_EVENT_CLICKED) {
+        return;
+    }
+    switch ((intptr_t)lv_event_get_user_data(event)) {
+    case FUEL_BTN_MINUS:
+        fuel_added_shown -= 0.1f;
+        if (fuel_added_shown < 0.0f) {
+            fuel_added_shown = 0.0f;
+        }
+        fuel_overlay_refresh();
+        break;
+    case FUEL_BTN_PLUS:
+        fuel_added_shown += 0.1f;
+        if (fuel_added_shown > 15.0f) {
+            fuel_added_shown = 15.0f;
+        }
+        fuel_overlay_refresh();
+        break;
+    case FUEL_BTN_SET:
+        fuel_gauge_reset_full(fuel_added_shown);
+        lv_obj_set_hidden(fuel_overlay, true);
+        break;
+    case FUEL_BTN_CANCEL:
+    default:
+        lv_obj_set_hidden(fuel_overlay, true);
+        break;
+    }
+}
+
+static void make_overlay_button(lv_obj_t *parent, int x, int y, int w, int h,
+                                uint32_t bg, const char *text,
+                                const lv_font_t *font, uint32_t fg,
+                                intptr_t which)
+{
+    lv_obj_t *btn = make_box(parent, x, y, w, h, bg, 8);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(btn, fuel_overlay_event, LV_EVENT_CLICKED,
+                        (void *)which);
+    lv_obj_t *label = lv_label_create(btn);
+    lv_label_set_text(label, text);
+    lv_obj_set_style_text_font(label, font, LV_PART_MAIN);
+    lv_obj_set_style_text_color(label, lv_color_hex(fg), LV_PART_MAIN);
+    lv_obj_center(label);
+}
+
+/* Created last in create_dashboard() so it sits above every panel. */
+static void create_fuel_overlay(lv_obj_t *screen)
+{
+    fuel_overlay = make_box(screen, 190, 92, 420, 296, C_PANEL, 12);
+    make_label(fuel_overlay, "REFUEL", 20, 14, 200, 36,
+               &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_LEFT);
+    make_label(fuel_overlay, "EST USED", 20, 64, 120, 22,
+               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    fuel_est_value = make_label(fuel_overlay, "0.0 L", 250, 58, 150, 30,
+                                &lv_font_dinish_semibold_28, C_TEXT,
+                                LV_TEXT_ALIGN_RIGHT);
+    make_label(fuel_overlay, "ADDED AT PUMP", 20, 106, 220, 22,
+               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    fuel_added_value = make_label(fuel_overlay, "0.0 L", 110, 130, 200, 52,
+                                  &lv_font_dinish_semibold_40, C_TEXT,
+                                  LV_TEXT_ALIGN_CENTER);
+    make_overlay_button(fuel_overlay, 20, 134, 64, 48, C_PANEL_ALT, "-",
+                        &lv_font_dinish_semibold_28, C_TEXT, FUEL_BTN_MINUS);
+    make_overlay_button(fuel_overlay, 336, 134, 64, 48, C_PANEL_ALT, "+",
+                        &lv_font_dinish_semibold_28, C_TEXT, FUEL_BTN_PLUS);
+    make_label(fuel_overlay, "SET FULL also learns from ADDED", 20, 196,
+               380, 20, &lv_font_dinish_semibold_14, C_MUTED,
+               LV_TEXT_ALIGN_CENTER);
+    make_overlay_button(fuel_overlay, 20, 228, 184, 52, C_GREEN, "SET FULL",
+                        &lv_font_dinish_semibold_20, C_BG, FUEL_BTN_SET);
+    make_overlay_button(fuel_overlay, 216, 228, 184, 52, C_PANEL_ALT,
+                        "CANCEL", &lv_font_dinish_semibold_20, C_TEXT,
+                        FUEL_BTN_CANCEL);
+    lv_obj_set_hidden(fuel_overlay, true);
+}
+
+/* A plain tap does nothing; only a hold of FUEL_HOLD_MS or longer opens
+   the refuel overlay, so it cannot trigger by accident while riding. */
+static void fuel_touch_event(lv_event_t *event)
+{
+    const lv_event_code_t code = lv_event_get_code(event);
+    if (code == LV_EVENT_PRESSED) {
+        fuel_press_ms = esp_log_timestamp();
+    } else if (code == LV_EVENT_RELEASED &&
+               (uint32_t)(esp_log_timestamp() - fuel_press_ms) >=
+                   FUEL_HOLD_MS) {
+        fuel_gauge_view_t fuel;
+        fuel_gauge_get(&fuel);
+        fuel_added_shown =
+            (float)((int)(fuel.consumed_l * 10.0f + 0.5f)) / 10.0f;
+        fuel_overlay_refresh();
+        lv_obj_move_foreground(fuel_overlay);
+        lv_obj_set_hidden(fuel_overlay, false);
+    }
+}
+
 static void create_dashboard(void)
 {
     lv_obj_t *screen = lv_screen_active();
@@ -233,6 +412,27 @@ static void create_dashboard(void)
     can_status_box = make_box(screen, 680, 9, 104, 29, 0x087B43, 15);
     can_status_label = make_label(screen, "CAN OFFLINE", 684, 18, 96, 20,
                                   &lv_font_dinish_semibold_14, C_TEXT, LV_TEXT_ALIGN_CENTER);
+
+    /* FUEL (virtual gauge): fills the header gap between the "701" logo
+       (ends at x=250) and the clock (starts at x=584). Segments span
+       x=314..491, the value is right-aligned ending at x=576. The touch
+       target covers the whole cluster; see fuel_touch_event(). */
+    make_label(screen, "FUEL", 264, 16, 46, 20,
+               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    for (int i = 0; i < FUEL_SEGMENT_COUNT; i++) {
+        fuel_segments[i] = make_box(screen, 314 + i * 18, 15, 15, 15,
+                                    C_BAR_OFF, 3);
+    }
+    fuel_value = make_label(screen, "--.-L", 498, 11, 78, 26,
+                            &lv_font_dinish_semibold_20, C_TEXT,
+                            LV_TEXT_ALIGN_RIGHT);
+    lv_obj_t *fuel_touch = lv_obj_create(screen);
+    lv_obj_remove_style_all(fuel_touch);
+    lv_obj_set_pos(fuel_touch, 256, 2);
+    lv_obj_set_size(fuel_touch, 324, 44);
+    lv_obj_add_flag(fuel_touch, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(fuel_touch, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(fuel_touch, fuel_touch_event, LV_EVENT_ALL, NULL);
 
     /* RPM strip */
     make_label(screen, "ENGINE RPM", 16, 60, 220, 26,
@@ -329,6 +529,9 @@ static void create_dashboard(void)
     make_label(screen, version_text, version_right - version_w, FOOTER_Y,
                version_w, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+
+    /* Refuel overlay last, so it renders above all panels. */
+    create_fuel_overlay(screen);
 }
 
 static bool is_fresh(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms)
@@ -453,6 +656,12 @@ static void can_ui_update(lv_timer_t *timer)
              (unsigned int)(trip.ride_s / 3600U),
              (unsigned int)((trip.ride_s / 60U) % 60U));
     lv_label_set_text(ride_value, text);
+
+    /* FUEL: virtual gauge in the header. "--.-L" while the module is
+       not running. */
+    fuel_gauge_view_t fuel;
+    fuel_gauge_get(&fuel);
+    set_fuel_display(&fuel);
 
     /* Speed: not defined in CAN_DATASHEET.md, so always shown as not
        acquired. */
@@ -591,5 +800,13 @@ void app_main(void)
     esp_err_t trip_result = trip_odometer_start();
     if (trip_result != ESP_OK) {
         ESP_LOGE(TAG, "Trip odometer unavailable: %s", esp_err_to_name(trip_result));
+    }
+
+    /* Virtual fuel gauge: consumption model over CAN RPM/throttle,
+       restored from NVS. */
+    esp_err_t fuel_result = fuel_gauge_start();
+    if (fuel_result != ESP_OK) {
+        ESP_LOGE(TAG, "Fuel gauge unavailable: %s",
+                 esp_err_to_name(fuel_result));
     }
 }
