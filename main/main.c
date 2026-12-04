@@ -944,8 +944,8 @@ static void notice_ui_update(void)
         shown_mode = mode;
         snprintf(shown_text, sizeof(shown_text), "%s", text);
         lv_label_set_text(notice_value, text);
-        lv_obj_set_style_text_color(notice_value,
-                                    lv_color_hex(mode == 0 ? C_TEXT : C_GREEN),
+        const uint32_t color = mode == 1 ? C_YELLOW : mode == 2 ? C_GREEN : C_TEXT;
+        lv_obj_set_style_text_color(notice_value, lv_color_hex(color),
                                     LV_PART_MAIN);
     }
 }
