@@ -121,11 +121,11 @@ static lv_obj_t *unknown_screen;
 #define UNKNOWN_FIELDS 7
 static lv_obj_t *unknown_cells[CAN_UNKNOWN_TRACKED_COUNT][UNKNOWN_FIELDS];
 static const int UNKNOWN_COL_OFF[UNKNOWN_FIELDS] = {
-    0, 40, 76, 116, 156, 196, 240,
+    0, 44, 82, 126, 170, 214, 262,
 };
 static lv_obj_t *unknown_fps_label;
 static lv_obj_t *unknown_other_label;
-static char unknown_row_cache[CAN_UNKNOWN_TRACKED_COUNT][64];
+static char unknown_row_cache[CAN_UNKNOWN_TRACKED_COUNT][128];
 static int unknown_row_flash[CAN_UNKNOWN_TRACKED_COUNT];
 static char unknown_fps_cache[48];
 static char unknown_other_cache[512];
@@ -282,7 +282,7 @@ static void set_fuel_display(const fuel_gauge_view_t *fuel)
     const int tenths =
         fuel->valid ? (int)(fuel->remaining_l * 10.0f + 0.5f) : -1;
     if (tenths != fuel_tenths) {
-        char text[12];
+        char text[16];
         if (tenths >= 0) {
             snprintf(text, sizeof(text), "%d.%dL", tenths / 10, tenths % 10);
         } else {
@@ -439,35 +439,37 @@ static void create_dashboard(void)
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_scrollbar_mode(screen, LV_SCROLLBAR_MODE_OFF);
 
-    /* Header */
-    make_label(screen, "SVARTPILEN", 16, 7, 190, 36,
+    /* Header: every item's glyphs / box are centred on y=24 (28 px font:
+       caps at y+2..y+22; 20 px: y+1..y+16; 14 px: y+2..y+11). */
+    make_label(screen, "SVARTPILEN", 16, 12, 190, 30,
                &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_LEFT);
-    make_label(screen, "701", 180, 7, 70, 36,
+    make_label(screen, "701", 180, 12, 70, 30,
                &lv_font_dinish_semibold_28, C_ORANGE, LV_TEXT_ALIGN_LEFT);
     /* Clock: "--:--" until the first BLE CTS sync from the iPhone. */
-    clock_value = make_label(screen, "--:--", 584, 13, 78, 30,
+    clock_value = make_label(screen, "--:--", 584, 12, 78, 30,
                &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_RIGHT);
-    can_status_box = make_box(screen, 680, 9, 104, 29, 0x087B43, 15);
-    can_status_label = make_label(screen, "CAN OFFLINE", 684, 18, 96, 20,
+    can_status_box = make_box(screen, 680, 10, 104, 28, 0x087B43, 14);
+    can_status_label = make_label(screen, "CAN OFFLINE", 684, 17, 96, 20,
                                   &lv_font_dinish_semibold_14, C_TEXT, LV_TEXT_ALIGN_CENTER);
 
     /* FUEL (virtual gauge): fills the header gap between the "701" logo
        (ends at x=250) and the clock (starts at x=584). Segments span
-       x=314..491, the value is right-aligned ending at x=576. The touch
+       x=312..519 (y=15..33); the label and the value start 7 / 10 px
+       beside them, their glyphs centred on the segment row. The touch
        target covers the whole cluster; see fuel_touch_event(). */
-    make_label(screen, "FUEL", 264, 16, 46, 20,
-               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    make_label(screen, "FUEL", 260, 15, 50, 20,
+               &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
     for (int i = 0; i < FUEL_SEGMENT_COUNT; i++) {
-        fuel_segments[i] = make_box(screen, 314 + i * 18, 15, 15, 15,
+        fuel_segments[i] = make_box(screen, 312 + i * 21, 15, 18, 18,
                                     C_BAR_OFF, 3);
     }
-    fuel_value = make_label(screen, "--.-L", 498, 11, 78, 26,
-                            &lv_font_dinish_semibold_20, C_TEXT,
-                            LV_TEXT_ALIGN_RIGHT);
+    fuel_value = make_label(screen, "--.-L", 529, 12, 55, 27,
+                            &lv_font_dinish_semibold_28, C_TEXT,
+                            LV_TEXT_ALIGN_LEFT);
     lv_obj_t *fuel_touch = lv_obj_create(screen);
     lv_obj_remove_style_all(fuel_touch);
-    lv_obj_set_pos(fuel_touch, 256, 2);
-    lv_obj_set_size(fuel_touch, 324, 44);
+    lv_obj_set_pos(fuel_touch, 254, 2);
+    lv_obj_set_size(fuel_touch, 330, 44);
     lv_obj_add_flag(fuel_touch, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(fuel_touch, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(fuel_touch, fuel_touch_event, LV_EVENT_ALL, NULL);
@@ -585,6 +587,9 @@ static void create_dashboard(void)
     lv_obj_set_size(catcher, 800, 432);
     lv_obj_add_flag(catcher, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(catcher, LV_OBJ_FLAG_SCROLLABLE);
+    /* Children bubble gestures to the parent by default; keep the
+       swipe on the catcher so its callback receives it. */
+    lv_obj_remove_flag(catcher, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(catcher, dash_gesture_event, LV_EVENT_GESTURE, NULL);
 
     /* Refuel overlay last, so it renders above all panels. */
@@ -645,13 +650,13 @@ static void create_unknown_screen(void)
         "ID", "D", "CUR", "MIN", "MAX", "RNG", "CHG",
     };
     static const int widths[UNKNOWN_FIELDS] = {
-        36, 30, 36, 36, 36, 36, 130,
+        40, 34, 40, 40, 40, 40, 120,
     };
     for (int col = 0; col < 2; col++) {
         for (int f = 0; f < UNKNOWN_FIELDS; f++) {
             make_label(screen, headers[f],
-                       16 + col * 392 + UNKNOWN_COL_OFF[f], 38, widths[f],
-                       18, &lv_font_dinish_semibold_14, C_MUTED,
+                       16 + col * 392 + UNKNOWN_COL_OFF[f], 35, widths[f],
+                       19, &lv_font_dinish_semibold_16, C_MUTED,
                        LV_TEXT_ALIGN_LEFT);
         }
     }
@@ -661,14 +666,17 @@ static void create_unknown_screen(void)
         for (int f = 0; f < UNKNOWN_FIELDS; f++) {
             unknown_cells[i][f] =
                 make_label(screen, "", 16 + col * 392 + UNKNOWN_COL_OFF[f],
-                           54 + row * 17, widths[f], 16,
-                           &lv_font_dinish_semibold_14, C_TEXT,
+                           54 + row * 19, widths[f], 19,
+                           &lv_font_dinish_semibold_16, C_TEXT,
                            LV_TEXT_ALIGN_LEFT);
         }
     }
-    unknown_other_label = make_label(screen, "", 16, 428, 768, 44,
-                                     &lv_font_dinish_semibold_14, C_MUTED,
+    /* One line below the grid; scrolls when the ID list is longer. */
+    unknown_other_label = make_label(screen, "", 16, 456, 768, 20,
+                                     &lv_font_dinish_semibold_16, C_MUTED,
                                      LV_TEXT_ALIGN_LEFT);
+    lv_label_set_long_mode(unknown_other_label,
+                           LV_LABEL_LONG_SCROLL_CIRCULAR);
 
     /* Gesture catcher below the header (RESET stays clickable): a right
        swipe returns to the dashboard. */
@@ -678,6 +686,9 @@ static void create_unknown_screen(void)
     lv_obj_set_size(catcher, 800, 444);
     lv_obj_add_flag(catcher, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(catcher, LV_OBJ_FLAG_SCROLLABLE);
+    /* Children bubble gestures to the parent by default; keep the
+       swipe on the catcher so its callback receives it. */
+    lv_obj_remove_flag(catcher, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(catcher, unknown_gesture_event, LV_EVENT_GESTURE,
                         NULL);
 }
@@ -709,7 +720,7 @@ static void unknown_ui_update(lv_timer_t *timer)
     for (int i = 0; i < CAN_UNKNOWN_TRACKED_COUNT; i++) {
         const can_unknown_byte_t *byte = &view.bytes[i];
         char fields[UNKNOWN_FIELDS][16];
-        char row[64];
+        char row[128];
         snprintf(fields[0], sizeof(fields[0]), "%03X",
                  (unsigned int)byte->id);
         snprintf(fields[1], sizeof(fields[1]), "D%u",

@@ -205,11 +205,15 @@ static void try_parse_response(void)
         portEXIT_CRITICAL(&s_disp_mux);
     } else if (strcmp(app_buf, LINE_APP_ID) == 0) {
         char text[LINE_TEXT_MAX_LEN];
+        /* Long LINE messages are cut to the footer buffer on purpose. */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-truncation"
         if (title_buf[0] != '\0' && msg_buf[0] != '\0') {
             snprintf(text, sizeof(text), "%s: %s", title_buf, msg_buf);
         } else {
             snprintf(text, sizeof(text), "%s%s", title_buf, msg_buf);
         }
+#pragma GCC diagnostic pop
         portENTER_CRITICAL(&s_disp_mux);
         strlcpy(s_line_text, text, sizeof(s_line_text));
         s_line_seq++;
