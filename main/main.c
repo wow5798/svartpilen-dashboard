@@ -9,6 +9,7 @@
 #include "esp_err.h"
 #include "esp_log.h"
 #include "ble_ams.h"
+#include "ble_ancs.h"
 #include "ble_time.h"
 #include "can_bus.h"
 #include "can_unknown.h"
@@ -83,6 +84,7 @@ static const char *TAG = "svartpilen_ui";
 #define FOOTER_Y           (EXAMPLE_LCD_V_RES - FOOTER_LABEL_H - 8)
 
 static lv_obj_t *clock_value;
+static lv_obj_t *notice_value;
 static lv_obj_t *title_value;
 static lv_obj_t *title_icon;
 static lv_obj_t *title_remaining;
@@ -566,6 +568,14 @@ static void create_dashboard(void)
                version_w, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
 
+    /* iPhone notice (ANCS) in the centre of the footer, in the gap between
+       the brand text (ends at x=296) and the version text: an incoming call
+       while it rings, otherwise the latest LINE message for a while. The JP
+       font renders caller names and message text; long text scrolls. */
+    notice_value = make_label(screen, "", 296, FOOTER_Y - 7, 280, 27,
+                              &lv_font_jp_title_24, C_TEXT, LV_TEXT_ALIGN_CENTER);
+    lv_label_set_long_mode(notice_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
+
     /* Gesture catcher: covers everything below the header (the header
        keeps the fuel cluster's own touch target). Created before the
        overlay so the overlay stays on top. */
@@ -897,6 +907,49 @@ static void can_ui_update(lv_timer_t *timer)
     lv_label_set_text(speed_value, "--");
 }
 
+/* How long a LINE message stays in the footer centre. */
+#define NOTICE_LINE_SHOW_MS 20000U
+
+/* Footer-centre notice (ANCS): an incoming call wins while it rings;
+   otherwise the latest LINE message shows for NOTICE_LINE_SHOW_MS.
+   Runs in the LVGL task, called from clock_ui_update. */
+static void notice_ui_update(void)
+{
+    static int shown_mode = -1;       /* 0 none, 1 call, 2 LINE */
+    static char shown_text[224];
+
+    char text[sizeof(shown_text)];
+    int mode = 0;
+    char name[80];
+    if (ble_ancs_call_active(name, sizeof(name))) {
+        if (name[0] != '\0') {
+            snprintf(text, sizeof(text), "着信中: %s", name);
+        } else {
+            snprintf(text, sizeof(text), "着信中");
+        }
+        mode = 1;
+    } else {
+        char line[192];
+        uint32_t received_ms = 0;
+        const uint32_t seq = ble_ancs_get_line(line, sizeof(line), &received_ms);
+        if (seq != 0 && line[0] != '\0' &&
+            esp_log_timestamp() - received_ms < NOTICE_LINE_SHOW_MS) {
+            snprintf(text, sizeof(text), "LINE: %s", line);
+            mode = 2;
+        } else {
+            text[0] = '\0';
+        }
+    }
+    if (mode != shown_mode || strcmp(text, shown_text) != 0) {
+        shown_mode = mode;
+        snprintf(shown_text, sizeof(shown_text), "%s", text);
+        lv_label_set_text(notice_value, text);
+        lv_obj_set_style_text_color(notice_value,
+                                    lv_color_hex(mode == 0 ? C_TEXT : C_GREEN),
+                                    LV_PART_MAIN);
+    }
+}
+
 /* Runs in the LVGL task (lv_timer). Shows the system clock, which BLE CTS
    sets and which keeps running while the iPhone is disconnected. */
 static void clock_ui_update(lv_timer_t *timer)
@@ -913,6 +966,9 @@ static void clock_ui_update(lv_timer_t *timer)
         lv_label_set_text(title_value, title);
         lv_obj_set_hidden(title_icon, title[0] == '\0');
     }
+
+    /* Footer-centre notice: incoming call / LINE message (ANCS). */
+    notice_ui_update();
 
     /* Remaining time of the track, right end of the title row. */
     static int shown_remaining = -2;

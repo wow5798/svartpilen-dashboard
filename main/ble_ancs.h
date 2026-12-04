@@ -1,14 +1,16 @@
 #pragma once
 
+#include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "host/ble_hs.h"
 
 /*
- * Apple Notification Center Service (ANCS) client, verification build:
- * logs every new iPhone notification (app identifier, title, message) to
- * check what apps such as Google Maps send during navigation. Nothing is
- * shown on screen yet.
+ * Apple Notification Center Service (ANCS) client. Every new iPhone
+ * notification is logged (app identifier, title, message), and two kinds
+ * are also published for the dashboard footer: incoming calls (shown
+ * while ringing) and LINE messages (latest one). See the getters below.
  *
  * iOS only forwards notifications after the user turns on "Share System
  * Notifications" for the accessory in Settings > Bluetooth; that switch
@@ -24,3 +26,15 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
 
 /* Forwarded from BLE_GAP_EVENT_DISCONNECT. */
 void ble_ancs_on_disconnect(void);
+
+/* True while an incoming-call notification is present on the iPhone
+   (ringing; cleared when the notification is removed, i.e. the call is
+   answered, declined or ends). Copies the caller name/number into name
+   ("" until the notification attributes arrive). Thread-safe. */
+bool ble_ancs_call_active(char *name, size_t size);
+
+/* Copies the latest LINE message as "sender: message" and returns a
+   counter that changes with every new LINE message (0 = none since
+   connect). When received_ms is non-NULL it receives the arrival time
+   in esp_log_timestamp() milliseconds. Thread-safe. */
+uint32_t ble_ancs_get_line(char *buf, size_t size, uint32_t *received_ms);

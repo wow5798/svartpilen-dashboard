@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
 
 static const char *TAG = "ble_ancs";
 
@@ -27,13 +28,20 @@ static const ble_uuid128_t ANCS_DATA_SOURCE_UUID = BLE_UUID128_INIT(
     0xB5, 0x4B, 0xD6, 0x24, 0xE9, 0xC6, 0xEA, 0x22);
 
 #define EVENT_ADDED            0
+#define EVENT_REMOVED          2
 #define EVENT_FLAG_PREEXISTING 0x04
+#define CATEGORY_INCOMING_CALL 1
 #define CMD_GET_NOTIF_ATTRS    0
 #define ATTR_APP_ID            0
 #define ATTR_TITLE             1
 #define ATTR_MESSAGE           3
 #define TITLE_MAX_LEN          64
 #define MESSAGE_MAX_LEN        160
+
+/* Footer display: LINE is identified by its iOS app identifier. */
+#define LINE_APP_ID            "jp.naver.line"
+#define CALLER_MAX_LEN         64
+#define LINE_TEXT_MAX_LEN      192
 
 #define MAX_CHRS               8
 #define PENDING_MAX            8
@@ -53,14 +61,31 @@ static uint16_t s_notif_source;
 static uint16_t s_control_point;
 static uint16_t s_data_source;
 
-/* New-notification UIDs waiting for an attribute request (one at a time). */
-static uint32_t s_pending[PENDING_MAX];
+/* New-notification UIDs waiting for an attribute request (one at a time),
+   with the category from the Notification Source packet. */
+typedef struct {
+    uint32_t uid;
+    uint8_t category;
+} pending_t;
+
+static pending_t s_pending[PENDING_MAX];
 static int s_pending_count;
 static bool s_request_active;
 static uint32_t s_request_uid;
+static uint8_t s_request_category;
 static uint8_t s_response[RESPONSE_MAX];
 static size_t s_response_len;
 static uint32_t s_preexisting_count;
+
+/* Footer display state, published for ble_ancs_call_active() and
+   ble_ancs_get_line(). Guarded by the spinlock; only plain copies inside. */
+static portMUX_TYPE s_disp_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool s_call_ringing;
+static uint32_t s_call_uid;
+static char s_call_name[CALLER_MAX_LEN];
+static char s_line_text[LINE_TEXT_MAX_LEN];
+static uint32_t s_line_seq;
+static uint32_t s_line_ms;
 
 static const char *category_name(uint8_t id)
 {
@@ -107,7 +132,8 @@ static void request_next(void)
         s_conn == BLE_HS_CONN_HANDLE_NONE) {
         return;
     }
-    s_request_uid = s_pending[0];
+    s_request_uid = s_pending[0].uid;
+    s_request_category = s_pending[0].category;
     memmove(&s_pending[0], &s_pending[1], (size_t)(s_pending_count - 1) * sizeof(s_pending[0]));
     s_pending_count--;
 
@@ -159,6 +185,37 @@ static void try_parse_response(void)
     ESP_LOGI(TAG, "uid=%" PRIu32 " app=%.*s | title=%.*s | message=%.*s", s_request_uid,
              app_len, app ? (const char *)app : "", title_len, title ? (const char *)title : "",
              message_len, message ? (const char *)message : "");
+
+    /* Publish the two kinds the dashboard footer shows. */
+    char app_buf[64], title_buf[TITLE_MAX_LEN + 1], msg_buf[MESSAGE_MAX_LEN + 1];
+    const size_t app_n = app_len < sizeof(app_buf) - 1 ? app_len : sizeof(app_buf) - 1;
+    const size_t title_n = title_len < TITLE_MAX_LEN ? title_len : TITLE_MAX_LEN;
+    const size_t msg_n = message_len < MESSAGE_MAX_LEN ? message_len : MESSAGE_MAX_LEN;
+    memcpy(app_buf, app ? app : (const uint8_t *)"", app_n);
+    app_buf[app_n] = '\0';
+    memcpy(title_buf, title ? title : (const uint8_t *)"", title_n);
+    title_buf[title_n] = '\0';
+    memcpy(msg_buf, message ? message : (const uint8_t *)"", msg_n);
+    msg_buf[msg_n] = '\0';
+    if (s_request_category == CATEGORY_INCOMING_CALL) {
+        portENTER_CRITICAL(&s_disp_mux);
+        if (s_call_ringing && s_request_uid == s_call_uid) {
+            strlcpy(s_call_name, title_buf, sizeof(s_call_name));
+        }
+        portEXIT_CRITICAL(&s_disp_mux);
+    } else if (strcmp(app_buf, LINE_APP_ID) == 0) {
+        char text[LINE_TEXT_MAX_LEN];
+        if (title_buf[0] != '\0' && msg_buf[0] != '\0') {
+            snprintf(text, sizeof(text), "%s: %s", title_buf, msg_buf);
+        } else {
+            snprintf(text, sizeof(text), "%s%s", title_buf, msg_buf);
+        }
+        portENTER_CRITICAL(&s_disp_mux);
+        strlcpy(s_line_text, text, sizeof(s_line_text));
+        s_line_seq++;
+        s_line_ms = esp_log_timestamp();
+        portEXIT_CRITICAL(&s_disp_mux);
+    }
     s_request_active = false;
     s_response_len = 0;
     request_next();
@@ -177,8 +234,27 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
         }
         const uint32_t uid = (uint32_t)ev[4] | ((uint32_t)ev[5] << 8) |
                              ((uint32_t)ev[6] << 16) | ((uint32_t)ev[7] << 24);
+        if (ev[0] == EVENT_REMOVED) {
+            /* A removed incoming call has been answered, declined or has
+               ended: stop showing it, and drop its queued request. */
+            for (int i = 0; i < s_pending_count; i++) {
+                if (s_pending[i].uid == uid) {
+                    memmove(&s_pending[i], &s_pending[i + 1],
+                            (size_t)(s_pending_count - i - 1) * sizeof(s_pending[0]));
+                    s_pending_count--;
+                    break;
+                }
+            }
+            portENTER_CRITICAL(&s_disp_mux);
+            if (s_call_ringing && uid == s_call_uid) {
+                s_call_ringing = false;
+                s_call_name[0] = '\0';
+            }
+            portEXIT_CRITICAL(&s_disp_mux);
+            return;
+        }
         if (ev[0] != EVENT_ADDED) {
-            return;                       /* modified / removed: not needed */
+            return;                       /* modified: not needed */
         }
         if (ev[1] & EVENT_FLAG_PREEXISTING) {
             s_preexisting_count++;        /* old notifications sent on connect */
@@ -186,8 +262,19 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
         }
         ESP_LOGI(TAG, "New notification uid=%" PRIu32 " category=%s flags=0x%02X",
                  uid, category_name(ev[2]), ev[1]);
+        if (ev[2] == CATEGORY_INCOMING_CALL) {
+            /* Show the call at once; the caller name follows with the
+               attributes. */
+            portENTER_CRITICAL(&s_disp_mux);
+            s_call_ringing = true;
+            s_call_uid = uid;
+            s_call_name[0] = '\0';
+            portEXIT_CRITICAL(&s_disp_mux);
+        }
         if (s_pending_count < PENDING_MAX) {
-            s_pending[s_pending_count++] = uid;
+            s_pending[s_pending_count].uid = uid;
+            s_pending[s_pending_count].category = ev[2];
+            s_pending_count++;
         } else {
             ESP_LOGW(TAG, "Pending queue full, uid=%" PRIu32 " skipped", uid);
         }
@@ -222,6 +309,38 @@ void ble_ancs_on_disconnect(void)
     s_request_active = false;
     s_response_len = 0;
     s_preexisting_count = 0;
+    portENTER_CRITICAL(&s_disp_mux);
+    s_call_ringing = false;
+    s_call_name[0] = '\0';
+    s_line_text[0] = '\0';
+    s_line_seq = 0;
+    s_line_ms = 0;
+    portEXIT_CRITICAL(&s_disp_mux);
+}
+
+bool ble_ancs_call_active(char *name, size_t size)
+{
+    portENTER_CRITICAL(&s_disp_mux);
+    const bool active = s_call_ringing;
+    if (name != NULL && size > 0) {
+        strlcpy(name, s_call_name, size);
+    }
+    portEXIT_CRITICAL(&s_disp_mux);
+    return active;
+}
+
+uint32_t ble_ancs_get_line(char *buf, size_t size, uint32_t *received_ms)
+{
+    portENTER_CRITICAL(&s_disp_mux);
+    const uint32_t seq = s_line_seq;
+    if (buf != NULL && size > 0) {
+        strlcpy(buf, s_line_text, size);
+    }
+    if (received_ms != NULL) {
+        *received_ms = s_line_ms;
+    }
+    portEXIT_CRITICAL(&s_disp_mux);
+    return seq;
 }
 
 /* ---- Discovery and subscription: Data Source first, then Notification
