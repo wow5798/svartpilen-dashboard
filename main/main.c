@@ -114,7 +114,13 @@ static uint32_t fuel_press_ms;
 /* Screens and the unknown-bytes screen (swipe left / right). */
 static lv_obj_t *dash_screen;
 static lv_obj_t *unknown_screen;
-static lv_obj_t *unknown_rows[CAN_UNKNOWN_TRACKED_COUNT];
+/* One label per field at a fixed x offset, so the columns align
+   exactly despite the proportional font. */
+#define UNKNOWN_FIELDS 7
+static lv_obj_t *unknown_cells[CAN_UNKNOWN_TRACKED_COUNT][UNKNOWN_FIELDS];
+static const int UNKNOWN_COL_OFF[UNKNOWN_FIELDS] = {
+    0, 40, 76, 116, 156, 196, 240,
+};
 static lv_obj_t *unknown_fps_label;
 static lv_obj_t *unknown_other_label;
 static char unknown_row_cache[CAN_UNKNOWN_TRACKED_COUNT][64];
@@ -623,20 +629,32 @@ static void create_unknown_screen(void)
                                 LV_PART_MAIN);
     lv_obj_center(reset_label);
 
-    /* Two columns of 21 rows. Column headers; alignment is approximate
-       (proportional font). */
+    /* Two columns of 21 rows, one label per field at fixed offsets:
+       the headers and the values line up exactly. */
+    static const char *const headers[UNKNOWN_FIELDS] = {
+        "ID", "D", "CUR", "MIN", "MAX", "RNG", "CHG",
+    };
+    static const int widths[UNKNOWN_FIELDS] = {
+        36, 30, 36, 36, 36, 36, 130,
+    };
     for (int col = 0; col < 2; col++) {
-        make_label(screen, "ID  D  CUR MIN MAX RNG  CHG", 16 + col * 392,
-                   38, 376, 18, &lv_font_dinish_semibold_14, C_MUTED,
-                   LV_TEXT_ALIGN_LEFT);
+        for (int f = 0; f < UNKNOWN_FIELDS; f++) {
+            make_label(screen, headers[f],
+                       16 + col * 392 + UNKNOWN_COL_OFF[f], 38, widths[f],
+                       18, &lv_font_dinish_semibold_14, C_MUTED,
+                       LV_TEXT_ALIGN_LEFT);
+        }
     }
     for (int i = 0; i < CAN_UNKNOWN_TRACKED_COUNT; i++) {
         const int col = i / 21;
         const int row = i % 21;
-        unknown_rows[i] = make_label(screen, "", 16 + col * 392,
-                                     54 + row * 17, 376, 16,
-                                     &lv_font_dinish_semibold_14, C_TEXT,
-                                     LV_TEXT_ALIGN_LEFT);
+        for (int f = 0; f < UNKNOWN_FIELDS; f++) {
+            unknown_cells[i][f] =
+                make_label(screen, "", 16 + col * 392 + UNKNOWN_COL_OFF[f],
+                           54 + row * 17, widths[f], 16,
+                           &lv_font_dinish_semibold_14, C_TEXT,
+                           LV_TEXT_ALIGN_LEFT);
+        }
     }
     unknown_other_label = make_label(screen, "", 16, 428, 768, 44,
                                      &lv_font_dinish_semibold_14, C_MUTED,
@@ -680,21 +698,39 @@ static void unknown_ui_update(lv_timer_t *timer)
 
     for (int i = 0; i < CAN_UNKNOWN_TRACKED_COUNT; i++) {
         const can_unknown_byte_t *byte = &view.bytes[i];
+        char fields[UNKNOWN_FIELDS][16];
         char row[64];
+        snprintf(fields[0], sizeof(fields[0]), "%03X",
+                 (unsigned int)byte->id);
+        snprintf(fields[1], sizeof(fields[1]), "D%u",
+                 (unsigned int)byte->index);
         if (byte->seen) {
-            snprintf(row, sizeof(row), "%03X D%u %02X %02X %02X %02X %u",
-                     (unsigned int)byte->id, (unsigned int)byte->index,
-                     (unsigned int)byte->cur, (unsigned int)byte->min,
-                     (unsigned int)byte->max,
-                     (unsigned int)(byte->max - byte->min),
+            snprintf(fields[2], sizeof(fields[2]), "%02X",
+                     (unsigned int)byte->cur);
+            snprintf(fields[3], sizeof(fields[3]), "%02X",
+                     (unsigned int)byte->min);
+            snprintf(fields[4], sizeof(fields[4]), "%02X",
+                     (unsigned int)byte->max);
+            snprintf(fields[5], sizeof(fields[5]), "%02X",
+                     (unsigned int)(byte->max - byte->min));
+            snprintf(fields[6], sizeof(fields[6]), "%u",
                      (unsigned int)byte->changes);
         } else {
-            snprintf(row, sizeof(row), "%03X D%u -- -- -- -- 0",
-                     (unsigned int)byte->id, (unsigned int)byte->index);
+            for (int f = 2; f < UNKNOWN_FIELDS - 1; f++) {
+                strcpy(fields[f], "--");
+            }
+            strcpy(fields[6], "0");
         }
+        /* One combined cache string per row; the labels are only
+           rewritten when any field changed. */
+        snprintf(row, sizeof(row), "%s %s %s %s %s %s %s", fields[0],
+                 fields[1], fields[2], fields[3], fields[4], fields[5],
+                 fields[6]);
         if (strcmp(row, unknown_row_cache[i]) != 0) {
             strcpy(unknown_row_cache[i], row);
-            lv_label_set_text(unknown_rows[i], row);
+            for (int f = 0; f < UNKNOWN_FIELDS; f++) {
+                lv_label_set_text(unknown_cells[i][f], fields[f]);
+            }
         }
         const bool flash = byte->seen && byte->changes > 0 &&
                            (uint32_t)(now_ms - byte->last_change_ms) <=
@@ -702,9 +738,11 @@ static void unknown_ui_update(lv_timer_t *timer)
         const int want = flash ? 1 : 0;
         if (want != unknown_row_flash[i]) {
             unknown_row_flash[i] = want;
-            lv_obj_set_style_text_color(
-                unknown_rows[i],
-                lv_color_hex(flash ? C_ORANGE : C_TEXT), LV_PART_MAIN);
+            for (int f = 0; f < UNKNOWN_FIELDS; f++) {
+                lv_obj_set_style_text_color(
+                    unknown_cells[i][f],
+                    lv_color_hex(flash ? C_ORANGE : C_TEXT), LV_PART_MAIN);
+            }
         }
     }
 

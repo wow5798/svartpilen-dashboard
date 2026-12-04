@@ -58,5 +58,6 @@ OTHER IDS for a new ID).
 
 - Not built or run on the device yet; first check is `idf.py build`
   together with the virtual fuel gauge on this branch.
-- Column alignment is approximate: the rows use the proportional
-  Dinish font, not a monospace font.
+- Columns are aligned by construction: each field is its own label at
+  a fixed x offset, so the proportional Dinish font cannot drift the
+  columns the way a single formatted string per row would.
