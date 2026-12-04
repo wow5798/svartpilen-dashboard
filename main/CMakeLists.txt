@@ -10,6 +10,7 @@ idf_component_register(
         "ble_ancs.c"
         "di_button.c"
         "fuel_gauge.c"
+        "lv_mem_psram.c"
         "sys_diag.c"
         "trip_odometer.c"
         "font_dinish_bold_88.c"
@@ -37,3 +38,7 @@ endif()
 if(lvgl_lib)
     target_compile_options(${lvgl_lib} PRIVATE -Wno-format)
 endif()
+
+# LVGL calls lv_malloc_core() & co. from lv_mem_psram.c; force the linker
+# to pull that object from this archive before liblvgl is scanned.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-u lv_malloc_core")
