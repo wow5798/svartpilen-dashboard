@@ -2,6 +2,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #include "esp_app_desc.h"
@@ -10,6 +11,7 @@
 #include "ble_ams.h"
 #include "ble_time.h"
 #include "can_bus.h"
+#include "can_unknown.h"
 #include "di_button.h"
 #include "fuel_gauge.h"
 #include "sys_diag.h"
@@ -108,6 +110,17 @@ static lv_obj_t *fuel_est_value;
 static lv_obj_t *fuel_added_value;
 static float fuel_added_shown;
 static uint32_t fuel_press_ms;
+
+/* Screens and the unknown-bytes screen (swipe left / right). */
+static lv_obj_t *dash_screen;
+static lv_obj_t *unknown_screen;
+static lv_obj_t *unknown_rows[CAN_UNKNOWN_TRACKED_COUNT];
+static lv_obj_t *unknown_fps_label;
+static lv_obj_t *unknown_other_label;
+static char unknown_row_cache[CAN_UNKNOWN_TRACKED_COUNT][64];
+static int unknown_row_flash[CAN_UNKNOWN_TRACKED_COUNT];
+static char unknown_fps_cache[48];
+static char unknown_other_cache[512];
 static lv_obj_t *rpm_value;
 static int rpm_lit_count = -1;
 
@@ -392,9 +405,26 @@ static void fuel_touch_event(lv_event_t *event)
     }
 }
 
+/* Left swipe on the dashboard (below the header) opens the
+   unknown-bytes screen. Ignored while the refuel overlay is open. */
+static void dash_gesture_event(lv_event_t *event)
+{
+    if (lv_event_get_code(event) != LV_EVENT_GESTURE) {
+        return;
+    }
+    if (!lv_obj_has_flag(fuel_overlay, LV_OBJ_FLAG_HIDDEN)) {
+        return;
+    }
+    if (unknown_screen != NULL &&
+        lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_LEFT) {
+        lv_screen_load(unknown_screen);
+    }
+}
+
 static void create_dashboard(void)
 {
-    lv_obj_t *screen = lv_screen_active();
+    lv_obj_t *screen = lv_obj_create(NULL);
+    dash_screen = screen;
     lv_obj_remove_style_all(screen);
     lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_set_style_bg_color(screen, lv_color_hex(C_BG), LV_PART_MAIN);
@@ -530,8 +560,163 @@ static void create_dashboard(void)
                version_w, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
 
+    /* Gesture catcher: covers everything below the header (the header
+       keeps the fuel cluster's own touch target). Created before the
+       overlay so the overlay stays on top. */
+    lv_obj_t *catcher = lv_obj_create(screen);
+    lv_obj_remove_style_all(catcher);
+    lv_obj_set_pos(catcher, 0, 48);
+    lv_obj_set_size(catcher, 800, 432);
+    lv_obj_add_flag(catcher, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(catcher, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(catcher, dash_gesture_event, LV_EVENT_GESTURE, NULL);
+
     /* Refuel overlay last, so it renders above all panels. */
     create_fuel_overlay(screen);
+
+    lv_screen_load(screen);
+}
+
+static void unknown_reset_event(lv_event_t *event)
+{
+    if (lv_event_get_code(event) == LV_EVENT_CLICKED) {
+        can_unknown_reset();
+    }
+}
+
+/* Right swipe returns to the dashboard. */
+static void unknown_gesture_event(lv_event_t *event)
+{
+    if (lv_event_get_code(event) != LV_EVENT_GESTURE) {
+        return;
+    }
+    if (lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_RIGHT &&
+        dash_screen != NULL) {
+        lv_screen_load(dash_screen);
+    }
+}
+
+static void create_unknown_screen(void)
+{
+    lv_obj_t *screen = lv_obj_create(NULL);
+    unknown_screen = screen;
+    lv_obj_remove_style_all(screen);
+    lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(screen, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_scrollbar_mode(screen, LV_SCROLLBAR_MODE_OFF);
+
+    make_label(screen, "UNKNOWN BYTES", 16, 8, 300, 26,
+               &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
+    unknown_fps_label = make_label(screen, "", 400, 12, 262, 20,
+                                   &lv_font_dinish_semibold_16, C_MUTED,
+                                   LV_TEXT_ALIGN_RIGHT);
+    lv_obj_t *reset_btn = make_box(screen, 678, 6, 106, 28, C_PANEL_ALT, 8);
+    lv_obj_add_flag(reset_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(reset_btn, unknown_reset_event, LV_EVENT_CLICKED,
+                        NULL);
+    lv_obj_t *reset_label = lv_label_create(reset_btn);
+    lv_label_set_text(reset_label, "RESET");
+    lv_obj_set_style_text_font(reset_label, &lv_font_dinish_semibold_16,
+                               LV_PART_MAIN);
+    lv_obj_set_style_text_color(reset_label, lv_color_hex(C_TEXT),
+                                LV_PART_MAIN);
+    lv_obj_center(reset_label);
+
+    /* Column header; alignment is approximate (proportional font). */
+    make_label(screen, "ID     D   CUR  MIN  MAX  RNG   CHG", 16, 38, 500,
+               18, &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    for (int i = 0; i < CAN_UNKNOWN_TRACKED_COUNT; i++) {
+        unknown_rows[i] = make_label(screen, "", 16, 58 + i * 20, 768, 19,
+                                     &lv_font_dinish_semibold_16, C_TEXT,
+                                     LV_TEXT_ALIGN_LEFT);
+    }
+    unknown_other_label = make_label(screen, "", 16, 424, 768, 48,
+                                     &lv_font_dinish_semibold_14, C_MUTED,
+                                     LV_TEXT_ALIGN_LEFT);
+
+    /* Gesture catcher below the header (RESET stays clickable): a right
+       swipe returns to the dashboard. */
+    lv_obj_t *catcher = lv_obj_create(screen);
+    lv_obj_remove_style_all(catcher);
+    lv_obj_set_pos(catcher, 0, 36);
+    lv_obj_set_size(catcher, 800, 444);
+    lv_obj_add_flag(catcher, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(catcher, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(catcher, unknown_gesture_event, LV_EVENT_GESTURE,
+                        NULL);
+}
+
+/* Runs in the LVGL task. Refreshes the unknown-bytes screen at 5 Hz,
+   and only while it is the active screen. A row flashes orange for
+   1.5 s after its byte changes, so changes can be spotted at a stop
+   without staring at the screen while riding. */
+static void unknown_ui_update(lv_timer_t *timer)
+{
+    (void)timer;
+    if (unknown_screen == NULL || lv_screen_active() != unknown_screen) {
+        return;
+    }
+
+    can_unknown_view_t view;
+    can_unknown_get(&view);
+    const uint32_t now_ms = esp_log_timestamp();
+
+    char fps_text[48];
+    snprintf(fps_text, sizeof(fps_text), "%u FPS  TOTAL %u",
+             (unsigned int)view.frames_per_sec,
+             (unsigned int)view.total_frames);
+    if (strcmp(fps_text, unknown_fps_cache) != 0) {
+        strcpy(unknown_fps_cache, fps_text);
+        lv_label_set_text(unknown_fps_label, fps_text);
+    }
+
+    for (int i = 0; i < CAN_UNKNOWN_TRACKED_COUNT; i++) {
+        const can_unknown_byte_t *byte = &view.bytes[i];
+        char row[64];
+        if (byte->seen) {
+            snprintf(row, sizeof(row),
+                     "%03X  D%u   %02X   %02X   %02X   %02X   %u",
+                     (unsigned int)byte->id, (unsigned int)byte->index,
+                     (unsigned int)byte->cur, (unsigned int)byte->min,
+                     (unsigned int)byte->max,
+                     (unsigned int)(byte->max - byte->min),
+                     (unsigned int)byte->changes);
+        } else {
+            snprintf(row, sizeof(row), "%03X  D%u   --   --   --   --   0",
+                     (unsigned int)byte->id, (unsigned int)byte->index);
+        }
+        if (strcmp(row, unknown_row_cache[i]) != 0) {
+            strcpy(unknown_row_cache[i], row);
+            lv_label_set_text(unknown_rows[i], row);
+        }
+        const bool flash = byte->seen && byte->changes > 0 &&
+                           (uint32_t)(now_ms - byte->last_change_ms) <=
+                               1500U;
+        const int want = flash ? 1 : 0;
+        if (want != unknown_row_flash[i]) {
+            unknown_row_flash[i] = want;
+            lv_obj_set_style_text_color(
+                unknown_rows[i],
+                lv_color_hex(flash ? C_ORANGE : C_TEXT), LV_PART_MAIN);
+        }
+    }
+
+    char other[512];
+    int pos = snprintf(other, sizeof(other), "OTHER IDS: ");
+    if (view.other_count == 0) {
+        pos += snprintf(other + pos, sizeof(other) - (size_t)pos, "-");
+    }
+    for (int i = 0; i < view.other_count && pos > 0 &&
+                    (size_t)pos < sizeof(other); i++) {
+        pos += snprintf(other + pos, sizeof(other) - (size_t)pos,
+                        "%03X(%u) ", (unsigned int)view.other_ids[i].id,
+                        (unsigned int)view.other_ids[i].count);
+    }
+    if (strcmp(other, unknown_other_cache) != 0) {
+        strcpy(unknown_other_cache, other);
+        lv_label_set_text(unknown_other_label, other);
+    }
 }
 
 static bool is_fresh(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms)
@@ -769,12 +954,22 @@ void app_main(void)
 
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         create_dashboard();
+        create_unknown_screen();
         lv_timer_create(can_ui_update, 100, NULL);
         lv_timer_create(clock_ui_update, 1000, NULL);
+        lv_timer_create(unknown_ui_update, 200, NULL);
         esp_lv_adapter_unlock();
     }
 
     ESP_LOGI(TAG, "Svartpilen dashboard UI started with live CAN data bindings");
+
+    /* Unknown-byte tracker: registers the CAN frame observer, so it
+       starts before CAN to see every frame. */
+    esp_err_t unknown_result = can_unknown_start();
+    if (unknown_result != ESP_OK) {
+        ESP_LOGE(TAG, "Unknown-byte tracker unavailable: %s",
+                 esp_err_to_name(unknown_result));
+    }
 
     /* CAN starts in Listen Only mode. No frames are transmitted. */
     esp_err_t can_result = can_bus_start(can_status_changed);

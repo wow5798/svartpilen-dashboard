@@ -26,6 +26,7 @@ static const char *TAG = "svartpilen_can";
 #endif
 
 static can_bus_status_callback_t s_status_callback;
+static can_bus_frame_observer_t s_frame_observer;
 static can_bus_state_t s_last_state = CAN_BUS_STOPPED;
 static bool s_state_notified;
 
@@ -183,6 +184,9 @@ static void can_rx_task(void *argument)
             twai_receive(&message, pdMS_TO_TICKS(CAN_RX_TIMEOUT_MS));
         if (result == ESP_OK) {
             rx_total++;
+            if (!message.rtr && s_frame_observer != NULL) {
+                s_frame_observer(&message);
+            }
             if (!message.rtr && update_snapshot(&message)) {
                 rx_decoded++;
             }
@@ -220,6 +224,11 @@ static void can_rx_task(void *argument)
         }
 #endif
     }
+}
+
+void can_bus_set_frame_observer(can_bus_frame_observer_t observer)
+{
+    s_frame_observer = observer;
 }
 
 esp_err_t can_bus_start(can_bus_status_callback_t status_callback)

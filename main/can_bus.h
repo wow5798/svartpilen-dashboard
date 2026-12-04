@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "driver/twai.h"
 #include "esp_err.h"
 
 typedef enum {
@@ -61,3 +62,10 @@ typedef struct {
 
 esp_err_t can_bus_start(can_bus_status_callback_t status_callback);
 bool can_bus_get_snapshot(can_bus_snapshot_t *snapshot);
+
+/* Optional observer for every received non-RTR frame, known and unknown
+   IDs alike. Called from the CAN RX task: it must be fast, must not
+   block, and must not call LVGL. Register before can_bus_start() to see
+   every frame; registering later only misses the first frames. */
+typedef void (*can_bus_frame_observer_t)(const twai_message_t *message);
+void can_bus_set_frame_observer(can_bus_frame_observer_t observer);

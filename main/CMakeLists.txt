@@ -3,6 +3,7 @@ idf_component_register(
         "main.c"
         "can_bus.c"
         "can_decoder.c"
+        "can_unknown.c"
         "ble_time.c"
         "ble_hid.c"
         "ble_ams.c"
