@@ -477,8 +477,9 @@ static void create_dashboard(void)
     /* RPM strip */
     make_label(screen, "ENGINE RPM", 16, 60, 220, 26,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    rpm_value = make_label(screen, "---- RPM", 600, 70, 184, 24,
-                            &lv_font_dinish_semibold_16, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
+    /* 20 px, baseline y=86 (8 px above the bar). */
+    rpm_value = make_label(screen, "---- RPM", 600, 70, 184, 20,
+                            &lv_font_dinish_semibold_20, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
     create_rpm_scale(screen);
 
     /* Main row */
@@ -518,8 +519,9 @@ static void create_dashboard(void)
     lv_obj_t *throttle_panel = make_box(screen, 8, 321, THROTTLE_PANEL_W, 82, C_PANEL, 12);
     make_label(throttle_panel, "THROTTLE", 20, 12, 180, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    throttle_value = make_label(throttle_panel, "---/255", THROTTLE_PANEL_W - 20 - 138, 8, 138, 36,
-                                &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_RIGHT);
+    /* Same 20 px font as the RPM value; baseline y=48, 6 px above the bar. */
+    throttle_value = make_label(throttle_panel, "---/255", THROTTLE_PANEL_W - 20 - 138, 32, 138, 20,
+                                &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_RIGHT);
     make_box(throttle_panel, 20, 54, THROTTLE_BAR_W, 14, C_BAR_OFF, 5);
     throttle_bar = make_box(throttle_panel, 20, 54, 1, 14, C_ORANGE, 5);
 
