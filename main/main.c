@@ -454,21 +454,21 @@ static void create_dashboard(void)
 
     /* FUEL (virtual gauge): fills the header gap between the "701" logo
        (ends at x=250) and the clock (starts at x=584). Segments span
-       x=312..519 (y=15..33); the label and the value start 7 / 10 px
+       x=304..511 (y=15..33); the label and the value start 7 / 10 px
        beside them, their glyphs centred on the segment row. The touch
        target covers the whole cluster; see fuel_touch_event(). */
-    make_label(screen, "FUEL", 260, 15, 50, 20,
+    make_label(screen, "FUEL", 252, 15, 50, 20,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
     for (int i = 0; i < FUEL_SEGMENT_COUNT; i++) {
-        fuel_segments[i] = make_box(screen, 312 + i * 21, 15, 18, 18,
+        fuel_segments[i] = make_box(screen, 304 + i * 21, 15, 18, 18,
                                     C_BAR_OFF, 3);
     }
-    fuel_value = make_label(screen, "--.-L", 529, 12, 55, 27,
+    fuel_value = make_label(screen, "--.-L", 521, 12, 55, 27,
                             &lv_font_dinish_semibold_28, C_TEXT,
                             LV_TEXT_ALIGN_LEFT);
     lv_obj_t *fuel_touch = lv_obj_create(screen);
     lv_obj_remove_style_all(fuel_touch);
-    lv_obj_set_pos(fuel_touch, 254, 2);
+    lv_obj_set_pos(fuel_touch, 246, 2);
     lv_obj_set_size(fuel_touch, 330, 44);
     lv_obj_add_flag(fuel_touch, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(fuel_touch, LV_OBJ_FLAG_SCROLLABLE);
@@ -482,35 +482,36 @@ static void create_dashboard(void)
     create_rpm_scale(screen);
 
     /* Main row */
-    lv_obj_t *speed_panel = make_box(screen, 8, 151, 322, 160, C_PANEL, 12);
+    lv_obj_t *speed_panel = make_box(screen, 8, 151, 362, 160, C_PANEL, 12);
     make_label(speed_panel, "SPEED", 20, 12, 150, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    /* "km/h" (45 px wide) ends 20 px before the panel's right edge (x=302),
+    /* "km/h" (45 px wide) ends 20 px before the panel's right edge (x=342),
        matching the 20 px left margin of the title. The 112 px value
-       (baseline y=136, same as "km/h") is centred in x=63..265 so the widest
-       3 digits (172 px) end at x=250, 7 px before "km/h" (x=257). */
-    speed_value = make_label(speed_panel, "--", 63, BIG_VALUE_Y, 202, BIG_VALUE_H,
+       (baseline y=136, same as "km/h") is centred on the panel (x=181), so
+       the widest 3 digits (172 px) span x=95..267, 30 px before "km/h". */
+    speed_value = make_label(speed_panel, "--", 20, BIG_VALUE_Y, 322, BIG_VALUE_H,
                              &lv_font_dinish_bold_112, C_TEXT, LV_TEXT_ALIGN_CENTER);
-    make_label(speed_panel, "km/h", 257, 120, 50, 26,
+    make_label(speed_panel, "km/h", 297, 120, 50, 26,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
 
-    lv_obj_t *gear_panel = make_box(screen, 338, 151, 188, 160, C_PANEL, 12);
+    lv_obj_t *gear_panel = make_box(screen, 378, 151, 188, 160, C_PANEL, 12);
     make_label(gear_panel, "GEAR", 12, 12, 164, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_CENTER);
     gear_value = make_label(gear_panel, "4", 12, BIG_VALUE_Y, 164, BIG_VALUE_H,
                             &lv_font_dinish_bold_112, C_ORANGE, LV_TEXT_ALIGN_CENTER);
 
-    lv_obj_t *right_panel = make_box(screen, 534, 151, 258, 160, C_PANEL, 12);
+    lv_obj_t *right_panel = make_box(screen, 574, 151, 218, 160, C_PANEL, 12);
     make_label(right_panel, "COOLANT", 16, 16, 110, 22,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    coolant_value = make_label(right_panel, "--", 102, 22, 104, 52,
+    /* Right-aligned 12 px before "°C" (x=170). */
+    coolant_value = make_label(right_panel, "--", 54, 22, 104, 52,
                                &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_RIGHT);
-    make_label(right_panel, "°C", 210, 39, 38, 24,
+    make_label(right_panel, "°C", 170, 39, 38, 24,
                &lv_font_dinish_semibold_16, C_TEXT, LV_TEXT_ALIGN_LEFT);
-    make_separator(right_panel, 16, 78, 226, 1);
+    make_separator(right_panel, 16, 78, 186, 1);
     make_label(right_panel, "RIDE TIME", 16, 94, 100, 22,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    ride_value = make_label(right_panel, "--", 94, 102, 148, 52,
+    ride_value = make_label(right_panel, "--", 54, 102, 148, 52,
                                &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_RIGHT);
 
     /* Bottom row */
@@ -527,9 +528,9 @@ static void create_dashboard(void)
     make_label(trip_panel, "DISTANCE", 20, 12, 100, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
     /* "km" (26 px wide) ends 20 px before the panel's right edge, matching
-       the 20 px left margin of the title; the value is right-aligned 6 px
+       the 20 px left margin of the title; the value is right-aligned 12 px
        before "km". */
-    trip_value = make_label(trip_panel, "--", TRIP_PANEL_W - 20 - 26 - 6 - 178, 22,
+    trip_value = make_label(trip_panel, "--", TRIP_PANEL_W - 20 - 26 - 12 - 178, 22,
                             178, 62,
                             &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_RIGHT);
     make_label(trip_panel, "km", TRIP_PANEL_W - 20 - 26, 37, 30, 26,
