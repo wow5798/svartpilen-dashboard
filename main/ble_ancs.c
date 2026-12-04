@@ -85,6 +85,7 @@ static uint32_t s_call_uid;
 static char s_call_name[CALLER_MAX_LEN];
 static char s_line_text[LINE_TEXT_MAX_LEN];
 static uint32_t s_line_seq;
+static uint32_t s_line_uid;   /* ANCS uid of the LINE message shown */
 static uint32_t s_line_ms;
 
 static const char *category_name(uint8_t id)
@@ -217,6 +218,7 @@ static void try_parse_response(void)
         portENTER_CRITICAL(&s_disp_mux);
         strlcpy(s_line_text, text, sizeof(s_line_text));
         s_line_seq++;
+        s_line_uid = s_request_uid;
         s_line_ms = esp_log_timestamp();
         portEXIT_CRITICAL(&s_disp_mux);
     }
@@ -240,7 +242,8 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
                              ((uint32_t)ev[6] << 16) | ((uint32_t)ev[7] << 24);
         if (ev[0] == EVENT_REMOVED) {
             /* A removed incoming call has been answered, declined or has
-               ended: stop showing it, and drop its queued request. */
+               ended; a removed LINE message was read or cleared on the
+               iPhone: stop showing it, and drop its queued request. */
             for (int i = 0; i < s_pending_count; i++) {
                 if (s_pending[i].uid == uid) {
                     memmove(&s_pending[i], &s_pending[i + 1],
@@ -253,6 +256,10 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
             if (s_call_ringing && uid == s_call_uid) {
                 s_call_ringing = false;
                 s_call_name[0] = '\0';
+            }
+            if (s_line_text[0] != '\0' && uid == s_line_uid) {
+                s_line_text[0] = '\0';
+                s_line_seq++;
             }
             portEXIT_CRITICAL(&s_disp_mux);
             return;

@@ -33,8 +33,9 @@ void ble_ancs_on_disconnect(void);
    ("" until the notification attributes arrive). Thread-safe. */
 bool ble_ancs_call_active(char *name, size_t size);
 
-/* Copies the latest LINE message as "sender: message" and returns a
-   counter that changes with every new LINE message (0 = none since
-   connect). When received_ms is non-NULL it receives the arrival time
+/* Copies the latest LINE message as "sender: message" ("" once that
+   notification is removed on the iPhone, i.e. read or cleared) and
+   returns a counter that changes with every new or removed LINE message
+   (0 = none since connect). When received_ms is non-NULL it receives the arrival time
    in esp_log_timestamp() milliseconds. Thread-safe. */
 uint32_t ble_ancs_get_line(char *buf, size_t size, uint32_t *received_ms);

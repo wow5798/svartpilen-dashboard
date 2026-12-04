@@ -919,11 +919,9 @@ static void can_ui_update(lv_timer_t *timer)
     lv_label_set_text(speed_value, "--");
 }
 
-/* How long a LINE message stays in the footer centre. */
-#define NOTICE_LINE_SHOW_MS 20000U
-
 /* Footer-centre notice (ANCS): an incoming call wins while it rings;
-   otherwise the latest LINE message shows for NOTICE_LINE_SHOW_MS.
+   otherwise the latest LINE message shows until its notification is
+   removed on the iPhone (read in LINE or cleared).
    Runs in the LVGL task, called from clock_ui_update. */
 static void notice_ui_update(void)
 {
@@ -942,10 +940,8 @@ static void notice_ui_update(void)
         mode = 1;
     } else {
         char line[192];
-        uint32_t received_ms = 0;
-        const uint32_t seq = ble_ancs_get_line(line, sizeof(line), &received_ms);
-        if (seq != 0 && line[0] != '\0' &&
-            esp_log_timestamp() - received_ms < NOTICE_LINE_SHOW_MS) {
+        const uint32_t seq = ble_ancs_get_line(line, sizeof(line), NULL);
+        if (seq != 0 && line[0] != '\0') {
             snprintf(text, sizeof(text), "LINE: %s", line);
             mode = 2;
         } else {
