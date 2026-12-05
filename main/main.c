@@ -1030,8 +1030,11 @@ static void clock_ui_update(lv_timer_t *timer)
         const time_t now_d = time(NULL);
         struct tm tm_d;
         localtime_r(&now_d, &tm_d);
-        snprintf(date_text, sizeof(date_text), "%d/%d",
-                 tm_d.tm_mon + 1, tm_d.tm_mday);
+        /* uint8_t casts bound the output ("255/255" fits 8 bytes) for
+           -Wformat-truncation; real values are 1..12 and 1..31. */
+        snprintf(date_text, sizeof(date_text), "%u/%u",
+                 (unsigned int)(uint8_t)(tm_d.tm_mon + 1),
+                 (unsigned int)(uint8_t)tm_d.tm_mday);
     }
     if (strcmp(date_text, shown_date) != 0) {
         snprintf(shown_date, sizeof(shown_date), "%s", date_text);
