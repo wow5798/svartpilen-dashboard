@@ -925,7 +925,7 @@ static void can_ui_update(lv_timer_t *timer)
 /* Notice above the RPM bar (ANCS): an incoming call wins while it rings;
    otherwise the latest LINE message shows until its notification is
    removed on the iPhone (read in LINE or cleared); otherwise the last
-   finished call stays ("着信がありました") until a newer notice takes
+   finished call stays ("着信") until a newer notice takes
    the slot.
    Runs in the LVGL task, called from clock_ui_update. */
 static void notice_ui_update(void)
@@ -953,11 +953,11 @@ static void notice_ui_update(void)
         } else if (ble_ancs_get_last_call(name, sizeof(name),
                                           alt, sizeof(alt)) != 0) {
             if (name[0] != '\0') {
-                snprintf(text, sizeof(text), "着信がありました: %s", name);
+                snprintf(text, sizeof(text), "着信: %s", name);
             } else if (alt[0] != '\0') {
                 snprintf(text, sizeof(text), "着信あり: %s", alt);
             } else {
-                snprintf(text, sizeof(text), "着信がありました");
+                snprintf(text, sizeof(text), "着信");
             }
             mode = 3;
         } else {
