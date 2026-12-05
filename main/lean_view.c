@@ -1,6 +1,7 @@
 #include "lean_view.h"
 
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 
 #include "esp_heap_caps.h"
@@ -381,5 +382,54 @@ void lean_view_set(bool valid, float deg)
         lv_label_set_text(s_value, "--°");
         lv_label_set_text(s_side, "");
         lv_label_set_text(s_status, "NO LEAN DATA YET");
+    }
+}
+
+/* Raw mode: tilts the drawing by lean_raw at a provisional
+   LEAN_RAW_DEG_PER_COUNT and shows the raw numbers instead of degrees.
+   Meaning, sign and scale of the 0x12B fields are unconfirmed. */
+#define LEAN_RAW_DEG_PER_COUNT 0.1f
+
+void lean_view_set_raw(bool valid, int lean_raw, int tilt_raw)
+{
+    static int shown_lean = INT32_MIN;
+    static int shown_tilt = INT32_MIN;
+    static int shown_valid = -1;
+    if (s_value == NULL) {
+        return;
+    }
+    if ((int)valid == shown_valid && lean_raw == shown_lean &&
+        tilt_raw == shown_tilt) {
+        return;
+    }
+    shown_valid = valid;
+    shown_lean = lean_raw;
+    shown_tilt = tilt_raw;
+
+    float deg = valid ? (float)lean_raw * LEAN_RAW_DEG_PER_COUNT : 0.0f;
+    if (deg > SCALE_MAX_DEG) {
+        deg = SCALE_MAX_DEG;
+    } else if (deg < -SCALE_MAX_DEG) {
+        deg = -SCALE_MAX_DEG;
+    }
+    if (isnan(s_shown_deg) || fabsf(deg - s_shown_deg) >= 0.5f ||
+        (int)valid != s_shown_valid) {
+        s_shown_deg = deg;
+        s_shown_valid = valid;
+        apply_angle(deg);
+        lv_obj_set_hidden(s_pointer, !valid);
+    }
+
+    if (valid) {
+        char text[40];
+        snprintf(text, sizeof(text), "%d", lean_raw);
+        lv_label_set_text(s_value, text);
+        lv_label_set_text(s_side, "LEAN RAW");
+        snprintf(text, sizeof(text), "TILT RAW %d  (x0.1 DEG?)", tilt_raw);
+        lv_label_set_text(s_status, text);
+    } else {
+        lv_label_set_text(s_value, "--");
+        lv_label_set_text(s_side, "LEAN RAW");
+        lv_label_set_text(s_status, "NO 0x12B FRAMES");
     }
 }

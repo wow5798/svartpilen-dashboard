@@ -20,3 +20,8 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb);
 /* Sets the shown angle in degrees, positive = leaning right. valid=false
    shows the bike upright with "--°". Clamped to +/-60. */
 void lean_view_set(bool valid, float deg);
+
+/* Raw test mode (0x12B unconfirmed): tilts the bike by lean_raw at a
+   provisional 0.1 degree per count and shows lean_raw / tilt_raw as raw
+   numbers. valid=false (no fresh 0x12B) shows the bike upright. */
+void lean_view_set_raw(bool valid, int lean_raw, int tilt_raw);

@@ -62,6 +62,7 @@ static const char *TAG = "svartpilen_ui";
 
 /* Provisional freshness limits (not yet derived from vehicle log timing). */
 #define RPM_HOLD_MS        500U   /* last non-zero 0x120 RPM candidate */
+#define LEAN_TIMEOUT_MS    500U   /* 0x12B lean/tilt (raw test) */
 #define GEAR_TIMEOUT_MS    300U   /* 0x129 */
 #define COOLANT_TIMEOUT_MS 2000U  /* 0x540 D0 == 0x04 */
 #define THROTTLE_TIMEOUT_MS 300U  /* 0x120 D2 */
@@ -875,6 +876,13 @@ static void can_ui_update(lv_timer_t *timer)
         is_fresh(now_ms, data.last_coolant_ms, COOLANT_TIMEOUT_MS);
     const bool throttle_valid = data.seen_120 &&
         is_fresh(now_ms, data.last_rx_120_ms, THROTTLE_TIMEOUT_MS);
+
+    /* Lean screen (only while shown): raw 0x12B lean/tilt, unconfirmed. */
+    if (lean_screen != NULL && lv_screen_active() == lean_screen) {
+        const bool lean_fresh = data.seen_12b &&
+            is_fresh(now_ms, data.last_rx_12b_ms, LEAN_TIMEOUT_MS);
+        lean_view_set_raw(lean_fresh, data.lean_raw, data.tilt_raw);
+    }
 
     char text[24];
 
