@@ -9,7 +9,7 @@
 /*
  * Apple Notification Center Service (ANCS) client. Every new iPhone
  * notification is logged (app identifier, title, message), and two kinds
- * are also published for the dashboard footer: incoming calls (shown
+ * are also published for the dashboard notice area: incoming calls (shown
  * while ringing) and LINE messages (latest one). See the getters below.
  *
  * iOS only forwards notifications after the user turns on "Share System

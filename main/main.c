@@ -573,11 +573,12 @@ static void create_dashboard(void)
                version_w, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
 
-    /* iPhone notice (ANCS) in the centre of the footer, in the gap between
-       the brand text (ends at x=296) and the version text: an incoming call
-       while it rings, otherwise the latest LINE message for a while. The JP
-       font renders caller names and message text; long text scrolls. */
-    notice_value = make_label(screen, "", 296, FOOTER_Y - 7, 280, 27,
+    /* iPhone notice (ANCS) centred above the RPM bar (bar top y=94, the
+       band below the header is otherwise empty): an incoming call while
+       it rings, otherwise the latest LINE message, otherwise the last
+       finished call. The JP font renders caller names and message text;
+       long text scrolls. */
+    notice_value = make_label(screen, "", 100, 58, 600, 27,
                               &lv_font_jp_title_24, C_TEXT, LV_TEXT_ALIGN_CENTER);
     lv_label_set_long_mode(notice_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
 
@@ -921,7 +922,7 @@ static void can_ui_update(lv_timer_t *timer)
     lv_label_set_text(speed_value, "--");
 }
 
-/* Footer-centre notice (ANCS): an incoming call wins while it rings;
+/* Notice above the RPM bar (ANCS): an incoming call wins while it rings;
    otherwise the latest LINE message shows until its notification is
    removed on the iPhone (read in LINE or cleared); otherwise the last
    finished call stays ("着信がありました") until a newer notice takes
@@ -991,7 +992,7 @@ static void clock_ui_update(lv_timer_t *timer)
         lv_obj_set_hidden(title_icon, title[0] == '\0');
     }
 
-    /* Footer-centre notice: incoming call / LINE message (ANCS). */
+    /* Notice above the RPM bar: incoming call / LINE message (ANCS). */
     notice_ui_update();
 
     /* Remaining time of the track, right end of the title row. */

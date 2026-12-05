@@ -41,7 +41,7 @@ static const ble_uuid128_t ANCS_DATA_SOURCE_UUID = BLE_UUID128_INIT(
 #define SUBTITLE_MAX_LEN       64
 #define MESSAGE_MAX_LEN        160
 
-/* Footer display: LINE is identified by its iOS app identifier. */
+/* Notice display: LINE is identified by its iOS app identifier. */
 #define LINE_APP_ID            "jp.naver.line"
 #define CALLER_MAX_LEN         64
 #define LINE_TEXT_MAX_LEN      192
@@ -80,7 +80,7 @@ static uint8_t s_response[RESPONSE_MAX];
 static size_t s_response_len;
 static uint32_t s_preexisting_count;
 
-/* Footer display state, published for ble_ancs_call_active() and
+/* Notice display state, published for ble_ancs_call_active() and
    ble_ancs_get_line(). Guarded by the spinlock; only plain copies inside. */
 static portMUX_TYPE s_disp_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_call_ringing;
@@ -200,7 +200,7 @@ static void try_parse_response(void)
              app_len, app ? (const char *)app : "", title_len, title ? (const char *)title : "",
              message_len, message ? (const char *)message : "");
 
-    /* Publish the two kinds the dashboard footer shows. */
+    /* Publish the two kinds the dashboard notice shows. */
     char app_buf[64], title_buf[TITLE_MAX_LEN + 1], sub_buf[SUBTITLE_MAX_LEN + 1],
          msg_buf[MESSAGE_MAX_LEN + 1];
     const size_t app_n = app_len < sizeof(app_buf) - 1 ? app_len : sizeof(app_buf) - 1;
@@ -227,7 +227,7 @@ static void try_parse_response(void)
         portEXIT_CRITICAL(&s_disp_mux);
     } else if (strcmp(app_buf, LINE_APP_ID) == 0) {
         char text[LINE_TEXT_MAX_LEN];
-        /* Long LINE messages are cut to the footer buffer on purpose. */
+        /* Long LINE messages are cut to the notice buffer on purpose. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-truncation"
         if (title_buf[0] != '\0' && msg_buf[0] != '\0') {
@@ -275,7 +275,7 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
             }
             portENTER_CRITICAL(&s_disp_mux);
             if (s_call_ringing && uid == s_call_uid) {
-                /* Keep the finished call as the footer's last-call record
+                /* Keep the finished call as the last-call record
                    until a newer call ends. */
                 strlcpy(s_last_call_name, s_call_name, sizeof(s_last_call_name));
                 strlcpy(s_last_call_alt, s_call_alt, sizeof(s_last_call_alt));
