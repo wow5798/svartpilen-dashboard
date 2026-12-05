@@ -935,6 +935,7 @@ static void notice_ui_update(void)
     char text[sizeof(shown_text)];
     int mode = 0;
     char name[80];
+    char alt[80];
     if (ble_ancs_call_active(name, sizeof(name))) {
         if (name[0] != '\0') {
             snprintf(text, sizeof(text), "着信中: %s", name);
@@ -948,9 +949,12 @@ static void notice_ui_update(void)
         if (seq != 0 && line[0] != '\0') {
             snprintf(text, sizeof(text), "LINE: %s", line);
             mode = 2;
-        } else if (ble_ancs_get_last_call(name, sizeof(name)) != 0) {
+        } else if (ble_ancs_get_last_call(name, sizeof(name),
+                                          alt, sizeof(alt)) != 0) {
             if (name[0] != '\0') {
                 snprintf(text, sizeof(text), "着信がありました: %s", name);
+            } else if (alt[0] != '\0') {
+                snprintf(text, sizeof(text), "着信あり: %s", alt);
             } else {
                 snprintf(text, sizeof(text), "着信がありました");
             }
@@ -964,7 +968,7 @@ static void notice_ui_update(void)
         snprintf(shown_text, sizeof(shown_text), "%s", text);
         lv_label_set_text(notice_value, text);
         const uint32_t color = mode == 1 ? C_YELLOW : mode == 2 ? C_GREEN
-                               : mode == 3 ? C_MUTED : C_TEXT;
+                               : mode == 3 ? C_RED : C_TEXT;
         lv_obj_set_style_text_color(notice_value, lv_color_hex(color),
                                     LV_PART_MAIN);
     }
