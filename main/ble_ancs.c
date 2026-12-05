@@ -31,14 +31,17 @@ static const ble_uuid128_t ANCS_DATA_SOURCE_UUID = BLE_UUID128_INIT(
 #define EVENT_REMOVED          2
 #define EVENT_FLAG_PREEXISTING 0x04
 #define CATEGORY_INCOMING_CALL 1
+#define CATEGORY_MISSED_CALL   2
 #define CMD_GET_NOTIF_ATTRS    0
 #define ATTR_APP_ID            0
 #define ATTR_TITLE             1
+#define ATTR_SUBTITLE          2
 #define ATTR_MESSAGE           3
 #define TITLE_MAX_LEN          64
+#define SUBTITLE_MAX_LEN       64
 #define MESSAGE_MAX_LEN        160
 
-/* Footer display: LINE is identified by its iOS app identifier. */
+/* Notice display: LINE is identified by its iOS app identifier. */
 #define LINE_APP_ID            "jp.naver.line"
 #define CALLER_MAX_LEN         64
 #define LINE_TEXT_MAX_LEN      192
@@ -77,12 +80,20 @@ static uint8_t s_response[RESPONSE_MAX];
 static size_t s_response_len;
 static uint32_t s_preexisting_count;
 
-/* Footer display state, published for ble_ancs_call_active() and
+/* Notice display state, published for ble_ancs_call_active() and
    ble_ancs_get_line(). Guarded by the spinlock; only plain copies inside. */
 static portMUX_TYPE s_disp_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_call_ringing;
 static uint32_t s_call_uid;
 static char s_call_name[CALLER_MAX_LEN];
+static char s_call_alt[CALLER_MAX_LEN];   /* subtitle/message: number fallback */
+static char s_last_call_name[CALLER_MAX_LEN];
+static char s_last_call_alt[CALLER_MAX_LEN];
+static uint32_t s_last_call_seq;
+/* Latest MissedCall notification; its removal on the iPhone clears the
+   last-call record. Only touched in the BLE host task (on_notify). */
+static uint32_t s_missed_uid;
+static bool s_missed_valid;
 static char s_line_text[LINE_TEXT_MAX_LEN];
 static uint32_t s_line_seq;
 static uint32_t s_line_uid;   /* ANCS uid of the LINE message shown */
@@ -144,6 +155,7 @@ static void request_next(void)
         (uint8_t)uid, (uint8_t)(uid >> 8), (uint8_t)(uid >> 16), (uint8_t)(uid >> 24),
         ATTR_APP_ID,
         ATTR_TITLE, TITLE_MAX_LEN & 0xFF, TITLE_MAX_LEN >> 8,
+        ATTR_SUBTITLE, SUBTITLE_MAX_LEN & 0xFF, SUBTITLE_MAX_LEN >> 8,
         ATTR_MESSAGE, MESSAGE_MAX_LEN & 0xFF, MESSAGE_MAX_LEN >> 8,
     };
     s_response_len = 0;
@@ -163,11 +175,11 @@ static void try_parse_response(void)
     if (s_response_len < 5) {
         return;
     }
-    const uint8_t *app = NULL, *title = NULL, *message = NULL;
-    uint16_t app_len = 0, title_len = 0, message_len = 0;
+    const uint8_t *app = NULL, *title = NULL, *subtitle = NULL, *message = NULL;
+    uint16_t app_len = 0, title_len = 0, subtitle_len = 0, message_len = 0;
     size_t pos = 5;
     int found = 0;
-    while (found < 3) {
+    while (found < 4) {
         if (pos + 3 > s_response_len) {
             return;                       /* wait for more fragments */
         }
@@ -179,6 +191,7 @@ static void try_parse_response(void)
         const uint8_t *data = &s_response[pos + 3];
         if (id == ATTR_APP_ID) { app = data; app_len = len; }
         else if (id == ATTR_TITLE) { title = data; title_len = len; }
+        else if (id == ATTR_SUBTITLE) { subtitle = data; subtitle_len = len; }
         else if (id == ATTR_MESSAGE) { message = data; message_len = len; }
         pos += 3 + len;
         found++;
@@ -187,26 +200,34 @@ static void try_parse_response(void)
              app_len, app ? (const char *)app : "", title_len, title ? (const char *)title : "",
              message_len, message ? (const char *)message : "");
 
-    /* Publish the two kinds the dashboard footer shows. */
-    char app_buf[64], title_buf[TITLE_MAX_LEN + 1], msg_buf[MESSAGE_MAX_LEN + 1];
+    /* Publish the two kinds the dashboard notice shows. */
+    char app_buf[64], title_buf[TITLE_MAX_LEN + 1], sub_buf[SUBTITLE_MAX_LEN + 1],
+         msg_buf[MESSAGE_MAX_LEN + 1];
     const size_t app_n = app_len < sizeof(app_buf) - 1 ? app_len : sizeof(app_buf) - 1;
     const size_t title_n = title_len < TITLE_MAX_LEN ? title_len : TITLE_MAX_LEN;
+    const size_t sub_n = subtitle_len < SUBTITLE_MAX_LEN ? subtitle_len : SUBTITLE_MAX_LEN;
     const size_t msg_n = message_len < MESSAGE_MAX_LEN ? message_len : MESSAGE_MAX_LEN;
     memcpy(app_buf, app ? app : (const uint8_t *)"", app_n);
     app_buf[app_n] = '\0';
     memcpy(title_buf, title ? title : (const uint8_t *)"", title_n);
     title_buf[title_n] = '\0';
+    memcpy(sub_buf, subtitle ? subtitle : (const uint8_t *)"", sub_n);
+    sub_buf[sub_n] = '\0';
     memcpy(msg_buf, message ? message : (const uint8_t *)"", msg_n);
     msg_buf[msg_n] = '\0';
     if (s_request_category == CATEGORY_INCOMING_CALL) {
         portENTER_CRITICAL(&s_disp_mux);
         if (s_call_ringing && s_request_uid == s_call_uid) {
             strlcpy(s_call_name, title_buf, sizeof(s_call_name));
+            /* Number fallback for the last-call record: the subtitle if
+               iOS provided one, otherwise the message field. */
+            strlcpy(s_call_alt, sub_buf[0] != '\0' ? sub_buf : msg_buf,
+                    sizeof(s_call_alt));
         }
         portEXIT_CRITICAL(&s_disp_mux);
     } else if (strcmp(app_buf, LINE_APP_ID) == 0) {
         char text[LINE_TEXT_MAX_LEN];
-        /* Long LINE messages are cut to the footer buffer on purpose. */
+        /* Long LINE messages are cut to the notice buffer on purpose. */
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wformat-truncation"
         if (title_buf[0] != '\0' && msg_buf[0] != '\0') {
@@ -254,8 +275,22 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
             }
             portENTER_CRITICAL(&s_disp_mux);
             if (s_call_ringing && uid == s_call_uid) {
+                /* Keep the finished call as the last-call record
+                   until a newer call ends. */
+                strlcpy(s_last_call_name, s_call_name, sizeof(s_last_call_name));
+                strlcpy(s_last_call_alt, s_call_alt, sizeof(s_last_call_alt));
+                s_last_call_seq++;
                 s_call_ringing = false;
                 s_call_name[0] = '\0';
+                s_call_alt[0] = '\0';
+            }
+            if (s_missed_valid && uid == s_missed_uid) {
+                /* The missed-call notification was cleared on the iPhone:
+                   drop the last-call record too. */
+                s_last_call_name[0] = '\0';
+                s_last_call_alt[0] = '\0';
+                s_last_call_seq = 0;
+                s_missed_valid = false;
             }
             if (s_line_text[0] != '\0' && uid == s_line_uid) {
                 s_line_text[0] = '\0';
@@ -280,7 +315,14 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
             s_call_ringing = true;
             s_call_uid = uid;
             s_call_name[0] = '\0';
+            s_call_alt[0] = '\0';
             portEXIT_CRITICAL(&s_disp_mux);
+        }
+        if (ev[2] == CATEGORY_MISSED_CALL) {
+            /* Remember which notification to watch for removal; it is
+               not shown itself. */
+            s_missed_uid = uid;
+            s_missed_valid = true;
         }
         if (s_pending_count < PENDING_MAX) {
             s_pending[s_pending_count].uid = uid;
@@ -323,6 +365,11 @@ void ble_ancs_on_disconnect(void)
     portENTER_CRITICAL(&s_disp_mux);
     s_call_ringing = false;
     s_call_name[0] = '\0';
+    s_call_alt[0] = '\0';
+    s_last_call_name[0] = '\0';
+    s_last_call_alt[0] = '\0';
+    s_last_call_seq = 0;
+    s_missed_valid = false;
     s_line_text[0] = '\0';
     s_line_seq = 0;
     s_line_ms = 0;
@@ -349,6 +396,21 @@ uint32_t ble_ancs_get_line(char *buf, size_t size, uint32_t *received_ms)
     }
     if (received_ms != NULL) {
         *received_ms = s_line_ms;
+    }
+    portEXIT_CRITICAL(&s_disp_mux);
+    return seq;
+}
+
+uint32_t ble_ancs_get_last_call(char *name, size_t name_size,
+                                char *alt, size_t alt_size)
+{
+    portENTER_CRITICAL(&s_disp_mux);
+    const uint32_t seq = s_last_call_seq;
+    if (name != NULL && name_size > 0) {
+        strlcpy(name, s_last_call_name, name_size);
+    }
+    if (alt != NULL && alt_size > 0) {
+        strlcpy(alt, s_last_call_alt, alt_size);
     }
     portEXIT_CRITICAL(&s_disp_mux);
     return seq;

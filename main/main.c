@@ -573,11 +573,12 @@ static void create_dashboard(void)
                version_w, FOOTER_LABEL_H,
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
 
-    /* iPhone notice (ANCS) in the centre of the footer, in the gap between
-       the brand text (ends at x=296) and the version text: an incoming call
-       while it rings, otherwise the latest LINE message for a while. The JP
-       font renders caller names and message text; long text scrolls. */
-    notice_value = make_label(screen, "", 296, FOOTER_Y - 7, 280, 27,
+    /* iPhone notice (ANCS) centred above the RPM bar (bar top y=94, the
+       band below the header is otherwise empty): an incoming call while
+       it rings, otherwise the latest LINE message, otherwise the last
+       finished call. The JP font renders caller names and message text;
+       long text scrolls. */
+    notice_value = make_label(screen, "", 100, 58, 600, 27,
                               &lv_font_jp_title_24, C_TEXT, LV_TEXT_ALIGN_CENTER);
     lv_label_set_long_mode(notice_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
 
@@ -921,18 +922,21 @@ static void can_ui_update(lv_timer_t *timer)
     lv_label_set_text(speed_value, "--");
 }
 
-/* Footer-centre notice (ANCS): an incoming call wins while it rings;
+/* Notice above the RPM bar (ANCS): an incoming call wins while it rings;
    otherwise the latest LINE message shows until its notification is
-   removed on the iPhone (read in LINE or cleared).
+   removed on the iPhone (read in LINE or cleared); otherwise the last
+   finished call stays ("着信") until a newer notice takes
+   the slot.
    Runs in the LVGL task, called from clock_ui_update. */
 static void notice_ui_update(void)
 {
-    static int shown_mode = -1;       /* 0 none, 1 call, 2 LINE */
+    static int shown_mode = -1;       /* 0 none, 1 call, 2 LINE, 3 last call */
     static char shown_text[224];
 
     char text[sizeof(shown_text)];
     int mode = 0;
     char name[80];
+    char alt[80];
     if (ble_ancs_call_active(name, sizeof(name))) {
         if (name[0] != '\0') {
             snprintf(text, sizeof(text), "着信中: %s", name);
@@ -946,6 +950,16 @@ static void notice_ui_update(void)
         if (seq != 0 && line[0] != '\0') {
             snprintf(text, sizeof(text), "LINE: %s", line);
             mode = 2;
+        } else if (ble_ancs_get_last_call(name, sizeof(name),
+                                          alt, sizeof(alt)) != 0) {
+            if (name[0] != '\0') {
+                snprintf(text, sizeof(text), "着信: %s", name);
+            } else if (alt[0] != '\0') {
+                snprintf(text, sizeof(text), "着信あり: %s", alt);
+            } else {
+                snprintf(text, sizeof(text), "着信");
+            }
+            mode = 3;
         } else {
             text[0] = '\0';
         }
@@ -954,7 +968,8 @@ static void notice_ui_update(void)
         shown_mode = mode;
         snprintf(shown_text, sizeof(shown_text), "%s", text);
         lv_label_set_text(notice_value, text);
-        const uint32_t color = mode == 1 ? C_YELLOW : mode == 2 ? C_GREEN : C_TEXT;
+        const uint32_t color = mode == 1 ? C_YELLOW : mode == 2 ? C_GREEN
+                               : mode == 3 ? C_RED : C_TEXT;
         lv_obj_set_style_text_color(notice_value, lv_color_hex(color),
                                     LV_PART_MAIN);
     }
@@ -977,7 +992,7 @@ static void clock_ui_update(lv_timer_t *timer)
         lv_obj_set_hidden(title_icon, title[0] == '\0');
     }
 
-    /* Footer-centre notice: incoming call / LINE message (ANCS). */
+    /* Notice above the RPM bar: incoming call / LINE message (ANCS). */
     notice_ui_update();
 
     /* Remaining time of the track, right end of the title row. */

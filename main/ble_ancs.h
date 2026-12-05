@@ -9,7 +9,7 @@
 /*
  * Apple Notification Center Service (ANCS) client. Every new iPhone
  * notification is logged (app identifier, title, message), and two kinds
- * are also published for the dashboard footer: incoming calls (shown
+ * are also published for the dashboard notice area: incoming calls (shown
  * while ringing) and LINE messages (latest one). See the getters below.
  *
  * iOS only forwards notifications after the user turns on "Share System
@@ -39,3 +39,12 @@ bool ble_ancs_call_active(char *name, size_t size);
    (0 = none since connect). When received_ms is non-NULL it receives the arrival time
    in esp_log_timestamp() milliseconds. Thread-safe. */
 uint32_t ble_ancs_get_line(char *buf, size_t size, uint32_t *received_ms);
+
+/* Counter for the most recent incoming call that has ended (answered,
+   declined or missed; 0 = none since connect, or the missed-call
+   notification was cleared on the iPhone). Copies the caller name into
+   name and the number fallback (the notification's subtitle, else its
+   message) into alt; either may be "". The record stays until a newer
+   call ends. Thread-safe. */
+uint32_t ble_ancs_get_last_call(char *name, size_t name_size,
+                                char *alt, size_t alt_size);
