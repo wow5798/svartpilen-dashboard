@@ -96,6 +96,8 @@ static lv_obj_t *coolant_value;
 static lv_obj_t *ride_value;
 static lv_obj_t *throttle_value;
 static lv_obj_t *trip_value;
+static lv_obj_t *ride_date;
+static lv_obj_t *trip_date;
 static lv_obj_t *throttle_bar;
 static lv_obj_t *rpm_segments[RPM_SEGMENT_COUNT];
 
@@ -514,6 +516,10 @@ static void create_dashboard(void)
                &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
     ride_value = make_label(right_panel, "--", 54, 102, 148, 52,
                                &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_RIGHT);
+    /* Date (M/D) under the RIDE TIME name: the day the counters belong
+       to. Filled by clock_ui_update while the iPhone time is synced. */
+    ride_date = make_label(right_panel, "", 16, 118, 90, 18,
+                           &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
 
     /* Bottom row */
     lv_obj_t *throttle_panel = make_box(screen, 8, 321, THROTTLE_PANEL_W, 82, C_PANEL, 12);
@@ -529,6 +535,9 @@ static void create_dashboard(void)
                                     C_PANEL, 12);
     make_label(trip_panel, "DISTANCE", 20, 12, 100, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    /* Date (M/D) under the DISTANCE name, same as under RIDE TIME. */
+    trip_date = make_label(trip_panel, "", 20, 38, 90, 18,
+                           &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
     /* "km" (26 px wide) ends 20 px before the panel's right edge, matching
        the 20 px left margin of the title; the value is right-aligned 12 px
        before "km". */
@@ -1011,6 +1020,23 @@ static void clock_ui_update(lv_timer_t *timer)
             snprintf(text, sizeof(text), "-%d:%02d", remaining / 60, remaining % 60);
         }
         lv_label_set_text(title_remaining, text);
+    }
+
+    /* Date under RIDE TIME / DISTANCE (the day those counters belong
+       to), shown only while the iPhone time (BLE CTS) is synced. */
+    static char shown_date[8] = "";
+    char date_text[8] = "";
+    if (ble_time_is_synced()) {
+        const time_t now_d = time(NULL);
+        struct tm tm_d;
+        localtime_r(&now_d, &tm_d);
+        snprintf(date_text, sizeof(date_text), "%d/%d",
+                 tm_d.tm_mon + 1, tm_d.tm_mday);
+    }
+    if (strcmp(date_text, shown_date) != 0) {
+        snprintf(shown_date, sizeof(shown_date), "%s", date_text);
+        lv_label_set_text(ride_date, date_text);
+        lv_label_set_text(trip_date, date_text);
     }
 
     if (!ble_time_is_synced()) {
