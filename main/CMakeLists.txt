@@ -10,6 +10,7 @@ idf_component_register(
         "ble_ancs.c"
         "di_button.c"
         "fuel_gauge.c"
+        "lean_view.c"
         "lv_mem_psram.c"
         "sys_diag.c"
         "trip_odometer.c"

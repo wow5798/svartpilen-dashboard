@@ -15,6 +15,7 @@
 #include "can_unknown.h"
 #include "di_button.h"
 #include "fuel_gauge.h"
+#include "lean_view.h"
 #include "sys_diag.h"
 #include "trip_odometer.h"
 #include "esp_lv_adapter.h"
@@ -118,6 +119,7 @@ static uint32_t fuel_press_ms;
 /* Screens and the unknown-bytes screen (swipe left / right). */
 static lv_obj_t *dash_screen;
 static lv_obj_t *unknown_screen;
+static lv_obj_t *lean_screen;
 /* One label per field at a fixed x offset, so the columns align
    exactly despite the proportional font. */
 #define UNKNOWN_FIELDS 7
@@ -416,7 +418,8 @@ static void fuel_touch_event(lv_event_t *event)
 }
 
 /* Left swipe on the dashboard (below the header) opens the
-   unknown-bytes screen. Ignored while the refuel overlay is open. */
+   unknown-bytes screen, a right swipe the lean-angle screen. Ignored
+   while the refuel overlay is open. */
 static void dash_gesture_event(lv_event_t *event)
 {
     if (lv_event_get_code(event) != LV_EVENT_GESTURE) {
@@ -425,9 +428,23 @@ static void dash_gesture_event(lv_event_t *event)
     if (!lv_obj_has_flag(fuel_overlay, LV_OBJ_FLAG_HIDDEN)) {
         return;
     }
-    if (unknown_screen != NULL &&
-        lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_LEFT) {
+    const lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+    if (unknown_screen != NULL && dir == LV_DIR_LEFT) {
         lv_screen_load(unknown_screen);
+    } else if (lean_screen != NULL && dir == LV_DIR_RIGHT) {
+        lv_screen_load(lean_screen);
+    }
+}
+
+/* Left swipe on the lean-angle screen returns to the dashboard. */
+static void lean_gesture_event(lv_event_t *event)
+{
+    if (lv_event_get_code(event) != LV_EVENT_GESTURE) {
+        return;
+    }
+    if (lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_LEFT &&
+        dash_screen != NULL) {
+        lv_screen_load(dash_screen);
     }
 }
 
@@ -1109,6 +1126,7 @@ void app_main(void)
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         create_dashboard();
         create_unknown_screen();
+        lean_screen = lean_view_create(lean_gesture_event);
         lv_timer_create(can_ui_update, 100, NULL);
         lv_timer_create(clock_ui_update, 1000, NULL);
         lv_timer_create(unknown_ui_update, 200, NULL);
