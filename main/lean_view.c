@@ -206,9 +206,9 @@ static void build_outline(void)
     ADD_POLY(bar, false, false);
     static const pt_t grip[] = {{88, 457}, {110, 459}};
     add_poly_c(grip, 2, false, true, C_TEXT, 5);
-    static const pt_t stalk[] = {{72, 455}, {80, 491}};
+    static const pt_t stalk[] = {{72, 455}, {88, 489}};
     ADD_POLY(stalk, false, true);
-    add_oval(84, 503, 13, 13, 2.0f, 16, true);
+    add_oval(92, 498, 10, 10, 2.0f, 16, true);
 
     /* Round meter sitting on the bar clamp, its display ring inside. */
     add_oval(0, 470, 17, 17, 2.0f, 24, false);
