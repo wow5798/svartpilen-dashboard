@@ -957,7 +957,7 @@ static void notice_ui_update(void)
         char line[192];
         const uint32_t seq = ble_ancs_get_line(line, sizeof(line), NULL);
         if (seq != 0 && line[0] != '\0') {
-            snprintf(text, sizeof(text), "LINE: %s", line);
+            snprintf(text, sizeof(text), "%s", line);
             mode = 2;
         } else if (ble_ancs_get_last_call(name, sizeof(name),
                                           alt, sizeof(alt)) != 0) {
