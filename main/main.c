@@ -518,8 +518,8 @@ static void create_dashboard(void)
                                &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_RIGHT);
     /* Date (M/D) under the RIDE TIME name: the day the counters belong
        to. Filled by clock_ui_update while the iPhone time is synced. */
-    ride_date = make_label(right_panel, "", 16, 118, 90, 18,
-                           &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    ride_date = make_label(right_panel, "", 16, 116, 90, 30,
+                           &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_LEFT);
 
     /* Bottom row */
     lv_obj_t *throttle_panel = make_box(screen, 8, 321, THROTTLE_PANEL_W, 82, C_PANEL, 12);
@@ -536,8 +536,8 @@ static void create_dashboard(void)
     make_label(trip_panel, "DISTANCE", 20, 12, 100, 24,
                &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
     /* Date (M/D) under the DISTANCE name, same as under RIDE TIME. */
-    trip_date = make_label(trip_panel, "", 20, 38, 90, 18,
-                           &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    trip_date = make_label(trip_panel, "", 20, 36, 90, 30,
+                           &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_LEFT);
     /* "km" (26 px wide) ends 20 px before the panel's right edge, matching
        the 20 px left margin of the title; the value is right-aligned 12 px
        before "km". */
