@@ -124,9 +124,9 @@ static void add_oval(float cx, float cy, float rx, float ry, float exponent,
     }
 }
 
-/* Slim rear view of the Svartpilen 701 (roughly 0.4 unit per mm): block
-   tread tyre, swingarm-mounted plate holder with indicators, narrow tail
-   and seat, angular tank with flared side covers, slightly raised wide
+/* Slim rear view of the Svartpilen 701 (roughly 0.4 unit per mm): plain
+   tyre, swingarm-mounted plate holder with indicators, narrow tail
+   and seat, angular tank with flared side covers, nearly level
    bars with round mirrors and the round meter, and the short silencer
    low on the right. */
 static void build_outline(void)
@@ -140,12 +140,8 @@ static void build_outline(void)
         }
     }
 
-    /* Tyre and its tread blocks. */
+    /* Tyre. */
     add_oval(0, 130, 30, 130, 3.2f, TYRE_POINTS, false);
-    for (int y = 40; y < 230; y += 22) {
-        const pt_t knob[] = {{30, (float)y}, {36, (float)(y + 6)}};
-        add_poly_c(knob, 2, false, true, C_MUTED, 2);
-    }
 
     /* Axle and swingarm ends. */
     static const pt_t axle[] = {{-46, 130}, {46, 130}};
@@ -154,7 +150,7 @@ static void build_outline(void)
     ADD_POLY(swingarm, true, true);
 
     /* Silencer, low on the right. */
-    add_oval(68, 104, 22, 16, 2.0f, 18, false);
+    add_oval(68, 104, 22, 22, 2.0f, 18, false);
 
     /* Footpegs and frame tubes from the tail down to the swingarm. */
     static const pt_t peg[] = {{50, 162}, {88, 162}};
@@ -199,24 +195,24 @@ static void build_outline(void)
     static const pt_t fork[] = {{34, 414}, {34, 426}};
     ADD_POLY(fork, false, true);
 
-    /* Risers and a slightly raised, wide handlebar; grips, round
+    /* Tall risers lifting a nearly level handlebar; grips, round
        mirrors. */
-    static const pt_t riser[] = {{20, 426}, {20, 438}};
+    static const pt_t riser[] = {{20, 426}, {20, 452}};
     ADD_POLY(riser, false, true);
     static const pt_t bar[] = {
-        {-152, 474}, {-124, 468}, {-96, 458}, {-52, 442}, {-30, 438},
-        {30, 438}, {52, 442}, {96, 458}, {124, 468}, {152, 474},
+        {-110, 459}, {-88, 457}, {-70, 455}, {-52, 454}, {-30, 452},
+        {30, 452}, {52, 454}, {70, 455}, {88, 457}, {110, 459},
     };
     ADD_POLY(bar, false, false);
-    static const pt_t grip[] = {{124, 468}, {152, 474}};
+    static const pt_t grip[] = {{88, 457}, {110, 459}};
     add_poly_c(grip, 2, false, true, C_TEXT, 5);
-    static const pt_t stalk[] = {{100, 460}, {110, 494}};
+    static const pt_t stalk[] = {{72, 455}, {80, 491}};
     ADD_POLY(stalk, false, true);
-    add_oval(114, 506, 13, 13, 2.0f, 16, true);
+    add_oval(84, 503, 13, 13, 2.0f, 16, true);
 
     /* Round meter sitting on the bar clamp, its display ring inside. */
-    add_oval(0, 456, 17, 17, 2.0f, 24, false);
-    add_oval(0, 456, 11, 11, 2.0f, 20, false);
+    add_oval(0, 470, 17, 17, 2.0f, 24, false);
+    add_oval(0, 470, 11, 11, 2.0f, 20, false);
     s_shapes[s_shape_count - 1].color = C_MUTED;
 }
 
