@@ -83,6 +83,8 @@ static portMUX_TYPE s_disp_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool s_call_ringing;
 static uint32_t s_call_uid;
 static char s_call_name[CALLER_MAX_LEN];
+static char s_last_call_name[CALLER_MAX_LEN];
+static uint32_t s_last_call_seq;
 static char s_line_text[LINE_TEXT_MAX_LEN];
 static uint32_t s_line_seq;
 static uint32_t s_line_uid;   /* ANCS uid of the LINE message shown */
@@ -254,6 +256,10 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
             }
             portENTER_CRITICAL(&s_disp_mux);
             if (s_call_ringing && uid == s_call_uid) {
+                /* Keep the finished call as the footer's last-call record
+                   until a newer call ends. */
+                strlcpy(s_last_call_name, s_call_name, sizeof(s_last_call_name));
+                s_last_call_seq++;
                 s_call_ringing = false;
                 s_call_name[0] = '\0';
             }
@@ -323,6 +329,8 @@ void ble_ancs_on_disconnect(void)
     portENTER_CRITICAL(&s_disp_mux);
     s_call_ringing = false;
     s_call_name[0] = '\0';
+    s_last_call_name[0] = '\0';
+    s_last_call_seq = 0;
     s_line_text[0] = '\0';
     s_line_seq = 0;
     s_line_ms = 0;
@@ -349,6 +357,17 @@ uint32_t ble_ancs_get_line(char *buf, size_t size, uint32_t *received_ms)
     }
     if (received_ms != NULL) {
         *received_ms = s_line_ms;
+    }
+    portEXIT_CRITICAL(&s_disp_mux);
+    return seq;
+}
+
+uint32_t ble_ancs_get_last_call(char *name, size_t size)
+{
+    portENTER_CRITICAL(&s_disp_mux);
+    const uint32_t seq = s_last_call_seq;
+    if (name != NULL && size > 0) {
+        strlcpy(name, s_last_call_name, size);
     }
     portEXIT_CRITICAL(&s_disp_mux);
     return seq;

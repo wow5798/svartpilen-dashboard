@@ -923,11 +923,13 @@ static void can_ui_update(lv_timer_t *timer)
 
 /* Footer-centre notice (ANCS): an incoming call wins while it rings;
    otherwise the latest LINE message shows until its notification is
-   removed on the iPhone (read in LINE or cleared).
+   removed on the iPhone (read in LINE or cleared); otherwise the last
+   finished call stays ("着信がありました") until a newer notice takes
+   the slot.
    Runs in the LVGL task, called from clock_ui_update. */
 static void notice_ui_update(void)
 {
-    static int shown_mode = -1;       /* 0 none, 1 call, 2 LINE */
+    static int shown_mode = -1;       /* 0 none, 1 call, 2 LINE, 3 last call */
     static char shown_text[224];
 
     char text[sizeof(shown_text)];
@@ -946,6 +948,13 @@ static void notice_ui_update(void)
         if (seq != 0 && line[0] != '\0') {
             snprintf(text, sizeof(text), "LINE: %s", line);
             mode = 2;
+        } else if (ble_ancs_get_last_call(name, sizeof(name)) != 0) {
+            if (name[0] != '\0') {
+                snprintf(text, sizeof(text), "着信がありました: %s", name);
+            } else {
+                snprintf(text, sizeof(text), "着信がありました");
+            }
+            mode = 3;
         } else {
             text[0] = '\0';
         }
@@ -954,7 +963,8 @@ static void notice_ui_update(void)
         shown_mode = mode;
         snprintf(shown_text, sizeof(shown_text), "%s", text);
         lv_label_set_text(notice_value, text);
-        const uint32_t color = mode == 1 ? C_YELLOW : mode == 2 ? C_GREEN : C_TEXT;
+        const uint32_t color = mode == 1 ? C_YELLOW : mode == 2 ? C_GREEN
+                               : mode == 3 ? C_MUTED : C_TEXT;
         lv_obj_set_style_text_color(notice_value, lv_color_hex(color),
                                     LV_PART_MAIN);
     }

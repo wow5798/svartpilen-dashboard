@@ -39,3 +39,9 @@ bool ble_ancs_call_active(char *name, size_t size);
    (0 = none since connect). When received_ms is non-NULL it receives the arrival time
    in esp_log_timestamp() milliseconds. Thread-safe. */
 uint32_t ble_ancs_get_line(char *buf, size_t size, uint32_t *received_ms);
+
+/* Counter for the most recent incoming call that has ended (answered,
+   declined or missed; 0 = none since connect). Copies its caller
+   name/number into name ("" when it never arrived). The record stays
+   until a newer call ends. Thread-safe. */
+uint32_t ble_ancs_get_last_call(char *name, size_t size);
