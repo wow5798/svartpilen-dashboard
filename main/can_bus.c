@@ -20,6 +20,7 @@ static const char *TAG = "svartpilen_can";
 #define CAN_STATUS_PERIOD_MS 1000
 #define CAN_STATS_PERIOD_MS 10000
 #define CAN_LOG_12B_PERIOD_MS 250
+#define CAN_LOG_540_PERIOD_MS 1000
 
 #ifndef CONFIG_SVARTPILEN_CAN_BITRATE
 #define CONFIG_SVARTPILEN_CAN_BITRATE 500000
@@ -158,6 +159,19 @@ static void log_12b(const uint8_t *d, uint32_t frames)
 }
 #endif
 
+#if CONFIG_SVARTPILEN_CAN_LOG_540
+/* Diagnostic only: the latest 0x540 frame of each mux (D0 = 0x02 / 0x04),
+   once per second, to find which bytes track coolant temperature. */
+static void log_540(const uint8_t *d02, uint32_t n02, const uint8_t *d04,
+                    uint32_t n04)
+{
+    ESP_LOGI(TAG, "540 02 n=%" PRIu32 " D=[%02X %02X %02X %02X %02X %02X %02X %02X]"
+             " | 04 n=%" PRIu32 " D=[%02X %02X %02X %02X %02X %02X %02X %02X]",
+             n02, d02[0], d02[1], d02[2], d02[3], d02[4], d02[5], d02[6], d02[7],
+             n04, d04[0], d04[1], d04[2], d04[3], d04[4], d04[5], d04[6], d04[7]);
+}
+#endif
+
 static void can_rx_task(void *argument)
 {
     (void)argument;
@@ -177,6 +191,13 @@ static void can_rx_task(void *argument)
     uint8_t last_12b[8] = {0};
     uint32_t frames_12b = 0;
 #endif
+#if CONFIG_SVARTPILEN_CAN_LOG_540
+    TickType_t last_540_tick = last_status_tick;
+    uint8_t last_540_02[8] = {0};
+    uint8_t last_540_04[8] = {0};
+    uint32_t frames_540_02 = 0;
+    uint32_t frames_540_04 = 0;
+#endif
 
     for (;;) {
         /* Blocks up to CAN_RX_TIMEOUT_MS; the task sleeps while idle. */
@@ -195,6 +216,18 @@ static void can_rx_task(void *argument)
                 message.data_length_code == 8) {
                 memcpy(last_12b, message.data, sizeof(last_12b));
                 frames_12b++;
+            }
+#endif
+#if CONFIG_SVARTPILEN_CAN_LOG_540
+            if (!message.rtr && !message.extd && message.identifier == 0x540 &&
+                message.data_length_code == 8) {
+                if (message.data[0] == 0x02) {
+                    memcpy(last_540_02, message.data, sizeof(last_540_02));
+                    frames_540_02++;
+                } else if (message.data[0] == 0x04) {
+                    memcpy(last_540_04, message.data, sizeof(last_540_04));
+                    frames_540_04++;
+                }
             }
 #endif
         } else if (result != ESP_ERR_TIMEOUT) {
@@ -220,6 +253,16 @@ static void can_rx_task(void *argument)
             if (frames_12b > 0) {
                 log_12b(last_12b, frames_12b);
                 frames_12b = 0;
+            }
+        }
+#endif
+#if CONFIG_SVARTPILEN_CAN_LOG_540
+        if ((now_tick - last_540_tick) >= pdMS_TO_TICKS(CAN_LOG_540_PERIOD_MS)) {
+            last_540_tick = now_tick;
+            if (frames_540_02 > 0 || frames_540_04 > 0) {
+                log_540(last_540_02, frames_540_02, last_540_04, frames_540_04);
+                frames_540_02 = 0;
+                frames_540_04 = 0;
             }
         }
 #endif

@@ -16,11 +16,13 @@
 static const char *TAG = "trip";
 
 /*
- * Wheel speed scale: km/h per raw unit of 0x12B D0-D1 (front wheel).
- * NOT CALIBRATED. 0 disables distance integration. Set it only after
- * comparing a riding log with the stock speedometer (see CAN_DATASHEET.md).
+ * Wheel speed scale: km/h per raw unit of 0x12B wheel speed.
+ * 2026-12-06, rear wheel on a stand: stock speedometer ~20 km/h while the
+ * rear raw (D2-D3) averaged 256.7 -> 20 / 256.7. Matches the stock meter
+ * (which may read a little high). The front wheel (D0-D1) is assumed to
+ * use the same unit; confirm with a riding log. 0 disables speed/distance.
  */
-#define TRIP_KMH_PER_WHEEL_RAW 0.0
+#define TRIP_KMH_PER_WHEEL_RAW (20.0 / 256.7)
 
 #define TRIP_TASK_PERIOD_MS   100
 #define TRIP_TASK_STACK_SIZE  4096
@@ -157,18 +159,38 @@ static bool save_state(void)
 }
 
 /* Returns km/h, or 0 when the speed is stale, invalid or not calibrated. */
-static double current_speed_kmh(uint32_t now_ms)
+/* Speed from 0x12B: the front wheel, or the rear while the front reads 0
+   (rear wheel on a stand). False when uncalibrated, 0x12B is stale, or
+   the value is implausible. */
+static bool read_speed_kmh(uint32_t now_ms, double *kmh)
 {
     if (!is_calibrated()) {
-        return 0.0;
+        return false;
     }
     can_bus_snapshot_t data;
     if (!can_bus_get_snapshot(&data) || !data.seen_12b ||
         (uint32_t)(now_ms - data.last_rx_12b_ms) > SPEED_TIMEOUT_MS) {
-        return 0.0;
+        return false;
     }
-    const double kmh = data.front_wheel_raw * TRIP_KMH_PER_WHEEL_RAW;
-    return (kmh > SPEED_MAX_KMH) ? 0.0 : kmh;
+    const uint16_t raw = data.front_wheel_raw != 0 ? data.front_wheel_raw
+                                                   : data.rear_wheel_raw;
+    const double value = raw * TRIP_KMH_PER_WHEEL_RAW;
+    if (value > SPEED_MAX_KMH) {
+        return false;
+    }
+    *kmh = value;
+    return true;
+}
+
+static double current_speed_kmh(uint32_t now_ms)
+{
+    double kmh = 0.0;
+    return read_speed_kmh(now_ms, &kmh) ? kmh : 0.0;
+}
+
+bool trip_odometer_speed_kmh(double *kmh)
+{
+    return read_speed_kmh(esp_log_timestamp(), kmh);
 }
 
 /* Riding time counts while the engine runs: a non-zero 0x120 RPM candidate

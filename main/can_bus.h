@@ -25,7 +25,7 @@ typedef struct {
     uint16_t rear_wheel_raw;
     uint16_t front_brake_raw;
     /* 0x540 D2, only from frames with D0 == 0x04. Raw value, no scaling. */
-    uint8_t coolant_raw;
+    uint16_t coolant_raw;     /* 0x540 D0 == 0x02, D6-D7 BE, 0.1 degC */
     /* 0x129 D0 upper nibble. 0 = N, 1..6 = gear. */
     uint8_t gear_129;
     /* 0x120 D2 throttle candidate. Raw value 0-255, no scaling. */

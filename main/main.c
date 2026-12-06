@@ -64,7 +64,7 @@ static const char *TAG = "svartpilen_ui";
 #define RPM_HOLD_MS        500U   /* last non-zero 0x120 RPM candidate */
 #define LEAN_TIMEOUT_MS    500U   /* 0x12B lean/tilt (raw test) */
 #define GEAR_TIMEOUT_MS    300U   /* 0x129 */
-#define COOLANT_TIMEOUT_MS 2000U  /* 0x540 D0 == 0x04 */
+#define COOLANT_TIMEOUT_MS 2000U  /* 0x540 D0 == 0x02 */
 #define THROTTLE_TIMEOUT_MS 300U  /* 0x120 D2 */
 
 #define THROTTLE_RAW_MAX   255U
@@ -851,6 +851,25 @@ static void apply_can_status(can_bus_state_t state)
                                 lv_color_hex(text_color), LV_PART_MAIN);
 }
 
+/* Label/bar setters that skip unchanged values: lv_label_set_text and
+   lv_obj_set_width invalidate even when nothing changes, and redrawing the
+   big values every 100 ms adds PSRAM load that can shift the RGB image. */
+static void set_label_text(lv_obj_t *label, const char *text)
+{
+    if (strcmp(lv_label_get_text(label), text) != 0) {
+        lv_label_set_text(label, text);
+    }
+}
+
+static void set_throttle_bar_width(int32_t width)
+{
+    static int32_t shown_width = -1;
+    if (width != shown_width) {
+        shown_width = width;
+        lv_obj_set_width(throttle_bar, width);
+    }
+}
+
 /* Runs in the LVGL task (lv_timer), so LVGL is already locked. */
 static void can_ui_update(lv_timer_t *timer)
 {
@@ -892,40 +911,41 @@ static void can_ui_update(lv_timer_t *timer)
     } else {
         snprintf(text, sizeof(text), "---- RPM");
     }
-    lv_label_set_text(rpm_value, text);
+    set_label_text(rpm_value, text);
     set_rpm_bar(rpm_valid, data.rpm_120);
 
     /* GEAR: 0x129 D0 upper nibble only. Valid values: 0 = N, 1..6.
        Any other value is shown as "-". */
     if (gear_valid && data.gear_129 <= 6) {
         if (data.gear_129 == 0) {
-            lv_label_set_text(gear_value, "N");
+            set_label_text(gear_value, "N");
         } else {
             snprintf(text, sizeof(text), "%u", (unsigned int)data.gear_129);
-            lv_label_set_text(gear_value, text);
+            set_label_text(gear_value, text);
         }
     } else {
-        lv_label_set_text(gear_value, "-");
+        set_label_text(gear_value, "-");
     }
 
-    /* COOLANT: 0x540 (D0 == 0x04) D2 raw value, no scaling. */
+    /* COOLANT: 0x540 (D0 == 0x02) D6-D7 in 0.1 degC, shown rounded. */
     if (coolant_valid) {
-        snprintf(text, sizeof(text), "%u", (unsigned int)data.coolant_raw);
-        lv_label_set_text(coolant_value, text);
+        snprintf(text, sizeof(text), "%u",
+                 (unsigned int)((data.coolant_raw + 5U) / 10U));
+        set_label_text(coolant_value, text);
     } else {
-        lv_label_set_text(coolant_value, "--");
+        set_label_text(coolant_value, "--");
     }
 
     /* THROTTLE: 0x120 D2 raw value 0-255, no scaling. */
     if (throttle_valid) {
         snprintf(text, sizeof(text), "%u/255", (unsigned int)data.throttle_raw);
-        lv_label_set_text(throttle_value, text);
+        set_label_text(throttle_value, text);
         int32_t width = (int32_t)((data.throttle_raw * THROTTLE_BAR_W) /
                                   THROTTLE_RAW_MAX);
-        lv_obj_set_width(throttle_bar, width < 1 ? 1 : width);
+        set_throttle_bar_width(width < 1 ? 1 : width);
     } else {
-        lv_label_set_text(throttle_value, "---/255");
-        lv_obj_set_width(throttle_bar, 1);
+        set_label_text(throttle_value, "---/255");
+        set_throttle_bar_width(1);
     }
 
     /* DISTANCE: today's distance. "--" while the wheel speed scale is not
@@ -934,16 +954,16 @@ static void can_ui_update(lv_timer_t *timer)
     trip_odometer_get(&trip);
     if (trip.calibrated) {
         snprintf(text, sizeof(text), "%.1f", trip.km);
-        lv_label_set_text(trip_value, text);
+        set_label_text(trip_value, text);
     } else {
-        lv_label_set_text(trip_value, "--");
+        set_label_text(trip_value, "--");
     }
 
     /* RIDE TIME: today's engine-running time as H:MM. */
     snprintf(text, sizeof(text), "%u:%02u",
              (unsigned int)(trip.ride_s / 3600U),
              (unsigned int)((trip.ride_s / 60U) % 60U));
-    lv_label_set_text(ride_value, text);
+    set_label_text(ride_value, text);
 
     /* FUEL: virtual gauge in the header. "--.-L" while the module is
        not running. */
@@ -951,9 +971,22 @@ static void can_ui_update(lv_timer_t *timer)
     fuel_gauge_get(&fuel);
     set_fuel_display(&fuel);
 
-    /* Speed: not defined in CAN_DATASHEET.md, so always shown as not
-       acquired. */
-    lv_label_set_text(speed_value, "--");
+    /* SPEED: 0x12B wheel speed (trip_odometer), smoothed because the raw
+       value jitters by about +/-20 % with engine pulses. "--" without fresh
+       0x12B frames. */
+    static double speed_shown = 0.0;
+    double speed_kmh = 0.0;
+    if (trip_odometer_speed_kmh(&speed_kmh)) {
+        speed_shown += (speed_kmh - speed_shown) * 0.3;
+        if (speed_kmh == 0.0 && speed_shown < 0.5) {
+            speed_shown = 0.0;
+        }
+        snprintf(text, sizeof(text), "%u", (unsigned int)(speed_shown + 0.5));
+        set_label_text(speed_value, text);
+    } else {
+        speed_shown = 0.0;
+        set_label_text(speed_value, "--");
+    }
 }
 
 /* Notice above the RPM bar (ANCS): an incoming call wins while it rings;

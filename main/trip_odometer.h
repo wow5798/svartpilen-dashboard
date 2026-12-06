@@ -29,3 +29,7 @@ typedef struct {
 } trip_odometer_view_t;
 
 void trip_odometer_get(trip_odometer_view_t *view);
+
+/* Current speed from the 0x12B wheel speed (front, or rear while the front
+   reads 0). False while uncalibrated or without fresh 0x12B frames. */
+bool trip_odometer_speed_kmh(double *kmh);

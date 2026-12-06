@@ -32,4 +32,13 @@ config SVARTPILEN_CAN_LOG_12B
         250 ms (not per frame) so lean/tilt bytes can be checked on the
         vehicle. Turn off once the 0x12B layout is confirmed.
 
+config SVARTPILEN_CAN_LOG_540
+    bool "Log 0x540 (coolant candidate) for diagnosis"
+    default y
+    help
+        Temporary diagnostic. Logs the latest 0x540 frame of each mux
+        (D0 = 0x02 and 0x04) once per second (not per frame) so the coolant
+        bytes can be checked while the engine warms up. Turn off once the
+        coolant source is confirmed.
+
 endmenu

@@ -71,11 +71,12 @@ uint32_t can_decoder_process(const twai_message_t *message,
         return flags;
 
     case 0x540:
-        /* Multiplexed by D0. Only D0 == 0x04 is used: D2 = coolant candidate,
-           raw value with no scaling. D0 == 0x02 and other frames are not
-           interpreted as RPM or GEAR. */
-        if (d[0] == 0x04) {
-            snapshot->coolant_raw = d[2];
+        /* Multiplexed by D0. Coolant = D0 == 0x02 frame, D6-D7 big-endian
+           in 0.1 degC (2026-12-06 logs: 13.8-14.3 degC engine off, 92.5-102.8
+           degC warm idle with a fan-like drop). D0 == 0x04 D2, used before,
+           only toggles between ~0x10 and ~0x22 and is not a temperature. */
+        if (d[0] == 0x02) {
+            snapshot->coolant_raw = (uint16_t)(((uint16_t)d[6] << 8) | d[7]);
             snapshot->seen_coolant = true;
             flags |= CAN_DECODE_COOLANT;
         }
