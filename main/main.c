@@ -489,7 +489,7 @@ static void create_dashboard(void)
 
     /* FUEL (virtual gauge): fills the header gap between the "701" logo
        (ends at x=250) and the clock (starts at x=584). Segments span
-       x=304..511 (y=15..33); the label and the value start 7 / 10 px
+       x=304..511 (y=15..33); the label and the value start 7 / 8 px
        beside them, their glyphs centred on the segment row. The touch
        target covers the whole cluster; see fuel_touch_event(). */
     make_label(screen, "FUEL", 252, 15, 50, 20,
@@ -498,7 +498,7 @@ static void create_dashboard(void)
         fuel_segments[i] = make_box(screen, 304 + i * 21, 15, 18, 18,
                                     C_BAR_OFF, 3);
     }
-    fuel_value = make_label(screen, "--.-L", 521, 12, 55, 27,
+    fuel_value = make_label(screen, "--.-L", 519, 12, 64, 27,
                             &lv_font_dinish_semibold_28, C_TEXT,
                             LV_TEXT_ALIGN_LEFT);
     lv_obj_t *fuel_touch = lv_obj_create(screen);
