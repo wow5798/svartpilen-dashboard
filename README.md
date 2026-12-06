@@ -64,13 +64,15 @@ Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUか
 
 | 列 | 内容 |
 |---|---|
-| DATE | 日付 |
+| DATE | 日付と曜日（`2026/12/07 (月)`、日曜は赤、土曜は青） |
 | DISTANCE | 距離（km） |
-| SPEED：AVG km/h | 50 km/h以上で走っている間の平均速度 |
-| SPEED：MAX km/h | 最高速度（約0.5秒で平滑化） |
-| LEAN：AVG L / AVG R | 左右それぞれ、5°以上傾いている間の平均リーン角 |
-| LEAN：MAX L / MAX R | 左右それぞれの最大リーン角 |
-| RIDE TIME | 走行時間（車速 1 km/h 以上）。`1h5m` 形式 |
+| SPEED：AVG | 50 km/h以上で走っている間の平均速度（km/h） |
+| SPEED：MAX | 最高速度（km/h、約0.5秒で平滑化） |
+| LEAN：AVG L / R | 左右それぞれ、5°以上傾いている間の平均リーン角 |
+| LEAN：MAX L / R | 左右それぞれの最大リーン角 |
+| RIDE TIME | 走行時間（車速 1 km/h 以上）。`1h 5m` 形式 |
+
+SPEEDの列は水色、LEANの列は黄緑で表示する。
 
 - リーン角は10 km/h以上の時だけ数える（サイドスタンドや駐車時の傾きを除くため）。
 - 記録が足りない値は `--`。平均速度は1分未満、平均リーン角は10秒未満のとき。
@@ -80,6 +82,18 @@ Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUか
 - 距離が100 m未満（0.0 km）の日は記録しない。
 
 ## ハードウェア
+
+### 使用部品
+
+| 部品 | 用途 |
+|---|---|
+| [Waveshare ESP32-S3-Touch-LCD-4.3B](https://docs.waveshare.com/ESP32-S3-Touch-LCD-4.3B) | 本体（ESP32-S3、4.3インチ 800×480 タッチLCD、CANトランシーバー） |
+| [Adafruit MPU-6050 6 DoF Accel and Gyro Sensor（STEMMA QT / Qwiic）](https://www.adafruit.com/product/3886) | リーン角用のIMU |
+| [シリコーンゴム マルチコア シールドケーブル](https://ja.aliexpress.com/item/1005008002305022.html) | 車両との配線 |
+| [住友電装 090型 HM 防水 6極 カプラー](https://www.amazon.co.jp/dp/B071199NND) | 車両側との接続 |
+| microSD 64 GB | 走行履歴の書き出し用（予定） |
+
+### 接続
 
 | 接続 | ピン | 備考 |
 |---|---|---|

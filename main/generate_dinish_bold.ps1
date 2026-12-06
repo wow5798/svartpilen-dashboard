@@ -5,7 +5,7 @@ if (-not (Test-Path $FontPath)) {
     throw "DINish-Bold.ttf not found: $FontPath"
 }
 
-$Sizes = @(88, 96)
+$Sizes = @(28, 88, 96)
 foreach ($Size in $Sizes) {
     $FontName = "lv_font_dinish_bold_$Size"
     $Output = Join-Path $PSScriptRoot "font_dinish_bold_$Size.c"
