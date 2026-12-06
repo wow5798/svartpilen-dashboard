@@ -5,7 +5,6 @@
 #include <string.h>
 #include <time.h>
 
-#include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_log.h"
 #include "ble_ams.h"
@@ -28,7 +27,7 @@ LV_FONT_DECLARE(lv_font_dinish_bold_88);
 LV_FONT_DECLARE(lv_font_dinish_bold_96);
 /* BIZ UDGothic Bold 24 px: ASCII, Latin-1, JIS X 0208 symbols/kana and
    level 1 + 2 kanji (song title). */
-LV_FONT_DECLARE(lv_font_jp_title_24);
+LV_FONT_DECLARE(lv_font_jp_title_28);
 /* Digits, "-", "N" and space only (SPEED / GEAR values). */
 LV_FONT_DECLARE(lv_font_dinish_bold_112);
 LV_FONT_DECLARE(lv_font_dinish_semibold_14);
@@ -44,7 +43,6 @@ static const char *TAG = "svartpilen_ui";
 #define C_PANEL_ALT   0x192633
 #define C_TEXT        0xF4F6F8
 #define C_MUTED       0xAAB5C1
-#define C_FOOTER_DIM  0x6E7A87   /* darker grey: footer brand text */
 #define C_LINE        0x40505F
 #define C_ORANGE      0xF58212
 #define C_GREEN       0x16C75B
@@ -83,8 +81,6 @@ static const char *TAG = "svartpilen_ui";
 
 /* Footer labels: height = font line height (15 px) so the text bottom sits
    8 px above the bottom of the 480 px screen, matching the header top margin. */
-#define FOOTER_LABEL_H     15
-#define FOOTER_Y           (EXAMPLE_LCD_V_RES - FOOTER_LABEL_H - 8)
 
 static lv_obj_t *clock_value;
 static lv_obj_t *notice_value;
@@ -579,48 +575,28 @@ static void create_dashboard(void)
     make_label(trip_panel, "km", TRIP_PANEL_W - 20 - 26, 37, 30, 26,
                &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
 
-    /* Song title (iPhone AMS) in the gap between the bottom row (ends at
-       y=403) and the footer (text from y=457): 26 px line centred at y=430.
-       A fixed music icon (LVGL LV_SYMBOL_AUDIO, Montserrat 24, 24 px wide)
-       sits at x=16; the title starts 8 px to its right and scrolls inside
-       x=48..672 when too long. The remaining time ("-3:21", up to
-       "-1:23:45" = 96 px) is right-aligned at x=784, 12 px after the title. Both fonts put the baseline 22 px below the
-       label top, so the same y aligns them. Hidden when nothing is playing. */
-    title_icon = make_label(screen, LV_SYMBOL_AUDIO, 16, 417, 24, 27,
-                            &lv_font_montserrat_24, C_GREEN, LV_TEXT_ALIGN_LEFT);
+    /* Song title (iPhone AMS) below the bottom row (ends at y=403): 30 px
+       line at y=426. A fixed music icon (LV_SYMBOL_AUDIO, Montserrat 28,
+       x=16..44, one px lower to share the baseline) with a 16 px gap; the
+       title (BIZ UD Gothic 28) scrolls inside x=60..652 when too long; the
+       remaining time ("-3:21", up to "-1:23:45") is right-aligned at x=784.
+       Hidden when nothing is playing. */
+    title_icon = make_label(screen, LV_SYMBOL_AUDIO, 16, 427, 28, 30,
+                            &lv_font_montserrat_28, C_GREEN, LV_TEXT_ALIGN_LEFT);
     lv_obj_set_hidden(title_icon, true);
-    title_value = make_label(screen, "", 48, 417, 624, 26,
-                             &lv_font_jp_title_24, C_GREEN, LV_TEXT_ALIGN_LEFT);
+    title_value = make_label(screen, "", 60, 426, 592, 30,
+                             &lv_font_jp_title_28, C_TEXT, LV_TEXT_ALIGN_LEFT);
     lv_label_set_long_mode(title_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    title_remaining = make_label(screen, "", 684, 417, 100, 26,
-                                 &lv_font_jp_title_24, C_GREEN, LV_TEXT_ALIGN_RIGHT);
-
-    /* Footer: no separator line; labels sit at the bottom edge of the screen. */
-    make_label(screen, "HUSQVARNA / 701", 16, FOOTER_Y, 280, FOOTER_LABEL_H,
-               &lv_font_dinish_semibold_16, C_FOOTER_DIM, LV_TEXT_ALIGN_LEFT);
-    make_label(screen, "RACING MODE", 590, FOOTER_Y, 194, FOOTER_LABEL_H,
-               &lv_font_dinish_semibold_16, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
-
-    /* System version (PROJECT_VER), right-aligned just left of "RACING MODE". */
-    lv_point_t racing_size;
-    lv_text_get_size(&racing_size, "RACING MODE", &lv_font_dinish_semibold_16,
-                     0, 0, LV_COORD_MAX, LV_TEXT_FLAG_NONE);
-    const int version_right = 784 - racing_size.x - 16;
-    const int version_w = 200;
-    char version_text[40];
-    snprintf(version_text, sizeof(version_text), "v%s",
-             esp_app_get_description()->version);
-    make_label(screen, version_text, version_right - version_w, FOOTER_Y,
-               version_w, FOOTER_LABEL_H,
-               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+    title_remaining = make_label(screen, "", 664, 426, 120, 30,
+                                 &lv_font_jp_title_28, C_GREEN, LV_TEXT_ALIGN_RIGHT);
 
     /* iPhone notice (ANCS) centred above the RPM bar (bar top y=94, the
        band below the header is otherwise empty): an incoming call while
        it rings, otherwise the latest LINE message, otherwise the last
        finished call. The JP font renders caller names and message text;
        long text scrolls. */
-    notice_value = make_label(screen, "", 100, 58, 600, 27,
-                              &lv_font_jp_title_24, C_TEXT, LV_TEXT_ALIGN_CENTER);
+    notice_value = make_label(screen, "", 100, 59, 600, 30,
+                              &lv_font_jp_title_28, C_TEXT, LV_TEXT_ALIGN_CENTER);
     lv_label_set_long_mode(notice_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
 
     /* Gesture catcher: covers everything below the header (the header

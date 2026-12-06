@@ -1,8 +1,9 @@
 # Name,   Type, SubType, Offset,  Size, Flags
 # Same nvs/phy_init offsets as the IDF single-app tables, so the stored BLE
-# bond and trip data survive. 4 MB app: the Japanese title font (24 px,
-# JIS level 1 + 2 kanji, ~1.9 MB) does not fit in smaller tables. Flash is
-# 16 MB.
+# bond and trip data survive. 4 MB app: the Japanese font (28 px, 2 bpp,
+# JIS level 1 + 2 kanji, ~1.3 MB) does not fit in smaller tables. Keep the
+# app small: with SPIRAM_XIP_FROM_PSRAM its rodata is copied into PSRAM,
+# and a ~6.7 MB build left no room for the frame buffers. Flash is 16 MB.
 nvs,      data, nvs,     0x9000,  0x6000,
 phy_init, data, phy,     0xf000,  0x1000,
 factory,  app,  factory, 0x10000, 4M,

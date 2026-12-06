@@ -122,6 +122,7 @@ CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
 CONFIG_LV_FONT_MONTSERRAT_16=y
 CONFIG_LV_FONT_MONTSERRAT_20=y
 CONFIG_LV_FONT_MONTSERRAT_24=y
+CONFIG_LV_FONT_MONTSERRAT_28=y
 # end of Built-in Fonts
 
 # Song title font (JIS level 1 + 2 kanji) exceeds the default 20-bit glyph
