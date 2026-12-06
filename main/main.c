@@ -73,6 +73,7 @@ static const char *TAG = "svartpilen_ui";
 
 /* SPEED / GEAR values (lv_font_dinish_bold_112: line height 81, baseline 2
    from the bottom). Label top 57 puts the baseline at y=136 in the panel. */
+#define DASH_SHIFT_Y       18     /* body below the header, see create_dashboard */
 #define BIG_VALUE_H        81
 #define BIG_VALUE_Y        (136 - (BIG_VALUE_H - 2))
 #define TRIP_PANEL_X       (8 + THROTTLE_PANEL_W + 8)
@@ -84,6 +85,10 @@ static const char *TAG = "svartpilen_ui";
 
 static lv_obj_t *clock_value;
 static lv_obj_t *notice_value;
+static lv_obj_t *notice_phone_icon;   /* smartphone outline: calls */
+static lv_obj_t *notice_line_icon;    /* green square + bubble: LINE */
+static lv_obj_t *notice_phone_parts[3];
+static void create_notice_icons(lv_obj_t *screen, int y);
 static lv_obj_t *title_value;
 static lv_obj_t *title_icon;
 static lv_obj_t *title_remaining;
@@ -576,18 +581,18 @@ static void create_dashboard(void)
                &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
 
     /* Song title (iPhone AMS) below the bottom row (ends at y=403): 30 px
-       line at y=426. A fixed music icon (LV_SYMBOL_AUDIO, Montserrat 28,
+       line at y=436. A fixed music icon (LV_SYMBOL_AUDIO, Montserrat 28,
        x=16..44, one px lower to share the baseline) with a 16 px gap; the
        title (BIZ UD Gothic 28) scrolls inside x=60..652 when too long; the
        remaining time ("-3:21", up to "-1:23:45") is right-aligned at x=784.
        Hidden when nothing is playing. */
-    title_icon = make_label(screen, LV_SYMBOL_AUDIO, 16, 427, 28, 30,
+    title_icon = make_label(screen, LV_SYMBOL_AUDIO, 16, 437, 28, 30,
                             &lv_font_montserrat_28, C_GREEN, LV_TEXT_ALIGN_LEFT);
     lv_obj_set_hidden(title_icon, true);
-    title_value = make_label(screen, "", 60, 426, 592, 30,
+    title_value = make_label(screen, "", 60, 436, 592, 30,
                              &lv_font_jp_title_28, C_TEXT, LV_TEXT_ALIGN_LEFT);
     lv_label_set_long_mode(title_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
-    title_remaining = make_label(screen, "", 664, 426, 120, 30,
+    title_remaining = make_label(screen, "", 664, 436, 120, 30,
                                  &lv_font_jp_title_28, C_GREEN, LV_TEXT_ALIGN_RIGHT);
 
     /* iPhone notice (ANCS) centred above the RPM bar (bar top y=94, the
@@ -598,6 +603,21 @@ static void create_dashboard(void)
     notice_value = make_label(screen, "", 100, 59, 600, 30,
                               &lv_font_jp_title_28, C_TEXT, LV_TEXT_ALIGN_CENTER);
     lv_label_set_long_mode(notice_value, LV_LABEL_LONG_SCROLL_CIRCULAR);
+
+    /* Everything between the header and the song title row moves down by
+       DASH_SHIFT_Y, using the room the removed footer left: the gap under
+       the header grows. Coordinates above are the pre-shift layout. */
+    const uint32_t child_count = lv_obj_get_child_count(screen);
+    for (uint32_t i = 0; i < child_count; i++) {
+        lv_obj_t *child = lv_obj_get_child(screen, (int32_t)i);
+        const int32_t y = lv_obj_get_style_y(child, LV_PART_MAIN);
+        if (y >= 50 && y < 420) {
+            lv_obj_set_y(child, y + DASH_SHIFT_Y);
+        }
+    }
+    /* The call / LINE notice stays nearer the header than the body. */
+    lv_obj_set_y(notice_value, 62);
+    create_notice_icons(screen, 63);
 
     /* Gesture catcher: covers everything below the header (the header
        keeps the fuel cluster's own touch target). Created before the
@@ -806,6 +826,57 @@ static void can_ui_update(lv_timer_t *timer)
     }
 }
 
+#define NOTICE_ICON_SIZE 28
+#define NOTICE_ICON_GAP  10
+#define NOTICE_TEXT_MAX  (600 - NOTICE_ICON_SIZE - NOTICE_ICON_GAP)
+#define C_LINE_GREEN     0x06C755
+
+/* Plain box child (no scroll, no click) for the notice icons. */
+static lv_obj_t *icon_part(lv_obj_t *parent, int x, int y, int w, int h, int radius)
+{
+    lv_obj_t *obj = lv_obj_create(parent);
+    lv_obj_remove_style_all(obj);
+    lv_obj_set_pos(obj, x, y);
+    lv_obj_set_size(obj, w, h);
+    lv_obj_set_style_radius(obj, radius, LV_PART_MAIN);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(obj, LV_OBJ_FLAG_CLICKABLE);
+    return obj;
+}
+
+/* Smartphone (outline, speaker slot, home bar) and LINE-style icon
+   (white speech bubble on the LINE green), both 28 x 28, hidden. */
+static void create_notice_icons(lv_obj_t *screen, int y)
+{
+    notice_phone_icon = icon_part(screen, 0, y, NOTICE_ICON_SIZE, NOTICE_ICON_SIZE, 0);
+    lv_obj_t *body = icon_part(notice_phone_icon, 6, 0, 16, 28, 4);
+    lv_obj_set_style_border_width(body, 2, LV_PART_MAIN);
+    notice_phone_parts[0] = body;
+    notice_phone_parts[1] = icon_part(notice_phone_icon, 11, 4, 6, 2, 1);
+    notice_phone_parts[2] = icon_part(notice_phone_icon, 10, 22, 8, 2, 1);
+    lv_obj_set_style_bg_opa(notice_phone_parts[1], LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(notice_phone_parts[2], LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_hidden(notice_phone_icon, true);
+
+    notice_line_icon = icon_part(screen, 0, y, NOTICE_ICON_SIZE, NOTICE_ICON_SIZE, 7);
+    lv_obj_set_style_bg_color(notice_line_icon, lv_color_hex(C_LINE_GREEN), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(notice_line_icon, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_t *bubble = icon_part(notice_line_icon, 4, 6, 20, 14, 7);
+    lv_obj_t *tail = icon_part(notice_line_icon, 8, 18, 5, 5, 1);
+    lv_obj_set_style_bg_color(bubble, lv_color_white(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(bubble, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(tail, lv_color_white(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(tail, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_hidden(notice_line_icon, true);
+}
+
+static void set_phone_icon_color(uint32_t color)
+{
+    lv_obj_set_style_border_color(notice_phone_parts[0], lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(notice_phone_parts[1], lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(notice_phone_parts[2], lv_color_hex(color), LV_PART_MAIN);
+}
+
 /* Notice above the RPM bar (ANCS): an incoming call wins while it rings;
    otherwise the latest LINE message shows until its notification is
    removed on the iPhone (read in LINE or cleared); otherwise the last
@@ -856,6 +927,30 @@ static void notice_ui_update(void)
                                : mode == 3 ? C_RED : C_TEXT;
         lv_obj_set_style_text_color(notice_value, lv_color_hex(color),
                                     LV_PART_MAIN);
+
+        /* Icon (smartphone for calls, LINE for LINE) left of the text,
+           icon + text centred as a group; long text scrolls. */
+        lv_obj_set_hidden(notice_phone_icon, mode != 1 && mode != 3);
+        lv_obj_set_hidden(notice_line_icon, mode != 2);
+        if (mode == 0) {
+            lv_obj_set_x(notice_value, 100);
+            lv_obj_set_width(notice_value, 600);
+        } else {
+            if (mode != 2) {
+                set_phone_icon_color(color);
+            }
+            lv_point_t size;
+            lv_text_get_size(&size, text, &lv_font_jp_title_28, 0, 0,
+                             LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+            int32_t text_w = size.x + 2;
+            if (text_w > NOTICE_TEXT_MAX) {
+                text_w = NOTICE_TEXT_MAX;
+            }
+            const int32_t x0 = 400 - (NOTICE_ICON_SIZE + NOTICE_ICON_GAP + text_w) / 2;
+            lv_obj_set_x(mode == 2 ? notice_line_icon : notice_phone_icon, x0);
+            lv_obj_set_x(notice_value, x0 + NOTICE_ICON_SIZE + NOTICE_ICON_GAP);
+            lv_obj_set_width(notice_value, text_w);
+        }
     }
 }
 

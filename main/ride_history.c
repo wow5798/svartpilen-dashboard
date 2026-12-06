@@ -20,7 +20,10 @@ static const char *TAG = "history";
 typedef struct {
     uint32_t meters;
     uint32_t ride_s;
+    uint32_t move_s;
 } stored_day_t;
+
+#define STORED_V1_SIZE 8   /* meters + ride_s, before move_s */
 
 /* Sorted newest first. */
 static ride_day_t *s_days;
@@ -85,13 +88,15 @@ esp_err_t ride_history_start(void)
     while (res == ESP_OK && opened && s_count < HISTORY_MAX_DAYS) {
         nvs_entry_info_t info;
         nvs_entry_info(it, &info);
-        stored_day_t stored;
+        stored_day_t stored = {0};
         size_t size = sizeof(stored);
         if (nvs_get_blob(handle, info.key, &stored, &size) == ESP_OK &&
-            size == sizeof(stored)) {
+            (size == sizeof(stored) || size == STORED_V1_SIZE)) {
             s_days[s_count].date = (uint32_t)strtoul(info.key, NULL, 10);
             s_days[s_count].meters = stored.meters;
             s_days[s_count].ride_s = stored.ride_s;
+            s_days[s_count].move_s = size == sizeof(stored) ? stored.move_s
+                                                            : stored.ride_s;
             s_count++;
         }
         res = nvs_entry_next(&it);
@@ -106,19 +111,21 @@ esp_err_t ride_history_start(void)
     return ESP_OK;
 }
 
-void ride_history_record(uint32_t date, uint32_t meters, uint32_t ride_s)
+void ride_history_record(uint32_t date, uint32_t meters, uint32_t ride_s,
+                         uint32_t move_s)
 {
     if (!s_ready || date == 0 || (meters == 0 && ride_s == 0)) {
         return;
     }
-    const ride_day_t day = {.date = date, .meters = meters, .ride_s = ride_s};
+    const ride_day_t day = {.date = date, .meters = meters, .ride_s = ride_s,
+                            .move_s = move_s};
     portENTER_CRITICAL(&s_lock);
     upsert_locked(&day);
     portEXIT_CRITICAL(&s_lock);
 
     char key[16];
     snprintf(key, sizeof(key), "%08" PRIu32, date);
-    const stored_day_t stored = {.meters = meters, .ride_s = ride_s};
+    const stored_day_t stored = {.meters = meters, .ride_s = ride_s, .move_s = move_s};
     nvs_handle_t handle;
     esp_err_t err = nvs_open_from_partition(HISTORY_PARTITION, HISTORY_NAMESPACE,
                                             NVS_READWRITE, &handle);
@@ -155,18 +162,22 @@ int ride_history_get(int first, ride_day_t *out, int max)
     return n;
 }
 
-void ride_history_month_total(uint32_t yyyymm, uint32_t *meters, uint32_t *ride_s)
+void ride_history_month_total(uint32_t yyyymm, uint32_t *meters, uint32_t *ride_s,
+                              uint32_t *move_s)
 {
     uint32_t m = 0;
     uint32_t s = 0;
+    uint32_t mv = 0;
     portENTER_CRITICAL(&s_lock);
     for (int i = 0; i < s_count; i++) {
         if (s_days[i].date / 100 == yyyymm) {
             m += s_days[i].meters;
             s += s_days[i].ride_s;
+            mv += s_days[i].move_s;
         }
     }
     portEXIT_CRITICAL(&s_lock);
     *meters = m;
     *ride_s = s;
+    *move_s = mv;
 }

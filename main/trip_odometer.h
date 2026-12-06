@@ -27,6 +27,7 @@ typedef struct {
     uint32_t date;     /* yyyymmdd of today's values, 0 while !date_known */
     double km;         /* today's distance (provisional while !date_known) */
     uint32_t ride_s;   /* today's engine-running time, seconds (same rule) */
+    uint32_t move_s;   /* today's moving time (wheel speed >= 3 km/h), s */
 } trip_odometer_view_t;
 
 void trip_odometer_get(trip_odometer_view_t *view);

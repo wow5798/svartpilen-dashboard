@@ -22,12 +22,14 @@ LV_FONT_DECLARE(lv_font_dinish_semibold_28);
 #define ROW_Y0     84
 #define ROW_H      32
 #define COL_DATE_X 24
-#define COL_DIST_R 520         /* right edge of the distance column */
+#define COL_DIST_R 440         /* right edge of the distance column */
+#define COL_AVG_R  610         /* right edge of the average-speed column */
 #define COL_TIME_R 760         /* right edge of the riding-time column */
 
 typedef struct {
     lv_obj_t *date;
     lv_obj_t *dist;
+    lv_obj_t *avg;
     lv_obj_t *time;
 } row_t;
 
@@ -77,6 +79,18 @@ static void format_time(uint32_t seconds, char *out, size_t size)
     snprintf(out, size, "%" PRIu32 ":%02" PRIu32, seconds / 3600, (seconds / 60) % 60);
 }
 
+/* Average speed while moving (wheel speed >= 3 km/h): stops and idling
+   do not count. "--" below a minute of moving. */
+static void format_avg(uint32_t meters, uint32_t seconds, char *out, size_t size)
+{
+    if (seconds < 60) {
+        snprintf(out, size, "--");
+        return;
+    }
+    const uint32_t kmh = (uint32_t)((meters * 3.6) / seconds + 0.5);
+    snprintf(out, size, "%" PRIu32 " km/h", kmh);
+}
+
 static void refresh(void)
 {
     trip_odometer_view_t today;
@@ -102,6 +116,7 @@ static void refresh(void)
     char date_text[40];
     char dist_text[32];
     char time_text[24];
+    char avg_text[24];
     int d = 0;
     for (int r = 0; r < ROWS; r++) {
         const bool is_today = first_row == 0 && r == 0;
@@ -115,17 +130,21 @@ static void refresh(void)
             }
             format_km((uint32_t)(today.km * 1000.0), dist_text, sizeof(dist_text));
             format_time(today.ride_s, time_text, sizeof(time_text));
+            format_avg((uint32_t)(today.km * 1000.0), today.move_s, avg_text,
+                       sizeof(avg_text));
             color = C_ORANGE;
         } else if (d < got) {
             format_date(days[d].date, date_text, sizeof(date_text));
             format_km(days[d].meters, dist_text, sizeof(dist_text));
             format_time(days[d].ride_s, time_text, sizeof(time_text));
+            format_avg(days[d].meters, days[d].move_s, avg_text, sizeof(avg_text));
             d++;
         } else {
-            date_text[0] = dist_text[0] = time_text[0] = '\0';
+            date_text[0] = dist_text[0] = time_text[0] = avg_text[0] = '\0';
         }
         set_text(s_rows[r].date, date_text);
         set_text(s_rows[r].dist, dist_text);
+        set_text(s_rows[r].avg, avg_text);
         set_text(s_rows[r].time, time_text);
         lv_obj_set_style_text_color(s_rows[r].date, lv_color_hex(color), LV_PART_MAIN);
     }
@@ -135,13 +154,17 @@ static void refresh(void)
     if (today.date_known) {
         uint32_t m = 0;
         uint32_t s = 0;
-        ride_history_month_total(today.date / 100, &m, &s);
+        uint32_t mv = 0;
+        ride_history_month_total(today.date / 100, &m, &s, &mv);
         m += (uint32_t)(today.km * 1000.0);
         s += today.ride_s;
+        mv += today.move_s;
         format_km(m, dist_text, sizeof(dist_text));
         format_time(s, time_text, sizeof(time_text));
-        snprintf(text, sizeof(text), "%04" PRIu32 "/%02" PRIu32 " TOTAL   %s   %s",
-                 today.date / 10000, (today.date / 100) % 100, dist_text, time_text);
+        format_avg(m, mv, avg_text, sizeof(avg_text));
+        snprintf(text, sizeof(text), "%04" PRIu32 "/%02" PRIu32 " TOTAL   %s   AVG %s   %s",
+                 today.date / 10000, (today.date / 100) % 100, dist_text, avg_text,
+                 time_text);
     } else {
         snprintf(text, sizeof(text), "MONTH TOTAL: WAITING FOR IPHONE TIME");
     }
@@ -206,6 +229,8 @@ lv_obj_t *history_view_create(lv_obj_t *back_screen)
               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
     make_text(screen, "DISTANCE", COL_DIST_R - 200, 50, 200, 22,
               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+    make_text(screen, "AVG SPEED", COL_AVG_R - 160, 50, 160, 22,
+              &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
     make_text(screen, "RIDE TIME", COL_TIME_R - 200, 50, 200, 22,
               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
     lv_obj_t *rule = lv_obj_create(screen);
@@ -221,7 +246,9 @@ lv_obj_t *history_view_create(lv_obj_t *back_screen)
                                    &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
         s_rows[r].dist = make_text(screen, "", COL_DIST_R - 200, y, 200, 26,
                                    &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_RIGHT);
-        s_rows[r].time = make_text(screen, "", COL_TIME_R - 200, y, 200, 26,
+        s_rows[r].avg = make_text(screen, "", COL_AVG_R - 160, y, 160, 26,
+                                  &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_RIGHT);
+        s_rows[r].time = make_text(screen, "", COL_TIME_R - 140, y, 140, 26,
                                    &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_RIGHT);
     }
 

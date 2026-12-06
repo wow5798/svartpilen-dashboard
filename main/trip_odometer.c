@@ -41,7 +41,7 @@ static const char *TAG = "trip";
 
 #define NVS_NAMESPACE         "trip"
 #define NVS_KEY               "state"
-#define STATE_VERSION         2
+#define STATE_VERSION         3
 
 typedef struct {
     uint16_t version;
@@ -51,10 +51,14 @@ typedef struct {
     uint32_t unsynced_m;      /* distance not yet assigned to a date, metres */
     uint32_t day_ride_s;      /* riding time of that date, seconds */
     uint32_t unsynced_ride_s; /* riding time not yet assigned to a date */
+    uint32_t day_move_s;      /* moving time (>= MOVING_KMH) of that date */
+    uint32_t unsynced_move_s; /* moving time not yet assigned to a date */
 } trip_state_t;
 
 /* Version 1 (distance only) is still loaded, with riding time 0. */
 #define STATE_V1_SIZE         16
+#define STATE_V2_SIZE         24
+#define MOVING_KMH            3.0     /* moving time counts at or above this */
 
 /* Owned by the trip task only (written before the task starts, then only
    by the task). */
@@ -63,6 +67,8 @@ static double s_day_m;
 static double s_unsynced_m;
 static double s_day_ride_s;
 static double s_unsynced_ride_s;
+static double s_day_move_s;
+static double s_unsynced_move_s;
 static bool s_date_known;
 
 /* Published copy for the UI. Only plain copies happen under s_mux. */
@@ -77,6 +83,7 @@ static void publish_view(void)
         .date = s_date_known ? s_date : 0,
         .km = (s_day_m + s_unsynced_m) / 1000.0,
         .ride_s = (uint32_t)(s_day_ride_s + s_unsynced_ride_s),
+        .move_s = (uint32_t)(s_day_move_s + s_unsynced_move_s),
     };
     portENTER_CRITICAL(&s_mux);
     s_view = view;
@@ -110,9 +117,10 @@ static void load_state(void)
     const esp_err_t err = nvs_get_blob(handle, NVS_KEY, &state, &size);
     nvs_close(handle);
 
-    const bool v2 = size == sizeof(state) && state.version == STATE_VERSION;
+    const bool v3 = size == sizeof(state) && state.version == STATE_VERSION;
+    const bool v2 = size == STATE_V2_SIZE && state.version == 2;
     const bool v1 = size == STATE_V1_SIZE && state.version == 1;
-    if (err != ESP_OK || (!v1 && !v2)) {
+    if (err != ESP_OK || (!v1 && !v2 && !v3)) {
         ESP_LOGW(TAG, "Saved trip state not usable (%s, size=%u)",
                  esp_err_to_name(err), (unsigned int)size);
         return;
@@ -120,8 +128,13 @@ static void load_state(void)
     s_date = state.date;
     s_day_m = state.day_m;
     s_unsynced_m = state.unsynced_m;
-    s_day_ride_s = v2 ? state.day_ride_s : 0;
-    s_unsynced_ride_s = v2 ? state.unsynced_ride_s : 0;
+    s_day_ride_s = v1 ? 0 : state.day_ride_s;
+    s_unsynced_ride_s = v1 ? 0 : state.unsynced_ride_s;
+    /* Before v3 there was no moving time: start it from the riding time
+       (engine on), which keeps that day's average a little low instead of
+       absurdly high. */
+    s_day_move_s = v3 ? state.day_move_s : s_day_ride_s;
+    s_unsynced_move_s = v3 ? state.unsynced_move_s : s_unsynced_ride_s;
     ESP_LOGI(TAG, "Restored (v%u): date=%" PRIu32 " day=%" PRIu32 " m/%" PRIu32
              " s unsynced=%" PRIu32 " m/%" PRIu32 " s",
              state.version, state.date, state.day_m, (uint32_t)s_day_ride_s,
@@ -139,6 +152,8 @@ static bool save_state(void)
         .unsynced_m = (uint32_t)s_unsynced_m,
         .day_ride_s = (uint32_t)s_day_ride_s,
         .unsynced_ride_s = (uint32_t)s_unsynced_ride_s,
+        .day_move_s = (uint32_t)s_day_move_s,
+        .unsynced_move_s = (uint32_t)s_unsynced_move_s,
     };
 
     nvs_handle_t handle;
@@ -219,15 +234,19 @@ static bool update_date(void)
         if (today == s_date) {
             s_day_m += s_unsynced_m;
             s_day_ride_s += s_unsynced_ride_s;
+            s_day_move_s += s_unsynced_move_s;
         } else {
             ESP_LOGI(TAG, "New day %" PRIu32 " (saved day %" PRIu32 ")", today, s_date);
             /* The saved day is over: keep it in the history. */
-            ride_history_record(s_date, (uint32_t)s_day_m, (uint32_t)s_day_ride_s);
+            ride_history_record(s_date, (uint32_t)s_day_m, (uint32_t)s_day_ride_s,
+                                (uint32_t)s_day_move_s);
             s_day_m = s_unsynced_m;
             s_day_ride_s = s_unsynced_ride_s;
+            s_day_move_s = s_unsynced_move_s;
         }
         s_unsynced_m = 0.0;
         s_unsynced_ride_s = 0.0;
+        s_unsynced_move_s = 0.0;
         s_date = today;
         s_date_known = true;
         return true;
@@ -236,10 +255,12 @@ static bool update_date(void)
     if (today != s_date) {
         ESP_LOGI(TAG, "Midnight: day %" PRIu32 " ended at %.0f m, %.0f s",
                  s_date, s_day_m, s_day_ride_s);
-        ride_history_record(s_date, (uint32_t)s_day_m, (uint32_t)s_day_ride_s);
+        ride_history_record(s_date, (uint32_t)s_day_m, (uint32_t)s_day_ride_s,
+                            (uint32_t)s_day_move_s);
         s_date = today;
         s_day_m = 0.0;
         s_day_ride_s = 0.0;
+        s_day_move_s = 0.0;
         return true;
     }
     return false;
@@ -271,14 +292,17 @@ static void trip_task(void *argument)
         const double delta_m = kmh / 3.6 * dt_s;
         const bool running = engine_running(now_ms);
         const double delta_ride_s = running ? dt_s : 0.0;
+        const double delta_move_s = kmh >= MOVING_KMH ? dt_s : 0.0;
 
         const bool save_now = update_date();
         if (s_date_known) {
             s_day_m += delta_m;
             s_day_ride_s += delta_ride_s;
+            s_day_move_s += delta_move_s;
         } else {
             s_unsynced_m += delta_m;
             s_unsynced_ride_s += delta_ride_s;
+            s_unsynced_move_s += delta_move_s;
         }
         const double total_m = s_day_m + s_unsynced_m;
         const double total_ride_s = s_day_ride_s + s_unsynced_ride_s;

@@ -51,11 +51,14 @@ static void diag_task(void *argument)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(DIAG_PERIOD_MS));
         ESP_LOGI(TAG, "stack free (min, bytes): nimble_host=%d lvgl=%d can_rx=%d "
-                 "trip=%d di_button=%d | internal heap free=%u min=%u",
+                 "trip=%d di_button=%d | internal heap free=%u min=%u | "
+                 "psram free=%u min=%u",
                  stack_free("nimble_host"), stack_free("lvgl"), stack_free("can_rx"),
                  stack_free("trip"), stack_free("di_button"),
                  (unsigned int)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                 (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
+                 (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned int)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned int)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM));
     }
 }
 
