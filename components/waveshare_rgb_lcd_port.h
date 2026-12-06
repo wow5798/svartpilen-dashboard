@@ -40,7 +40,9 @@
 #if ESP_PANEL_USE_1024_600_LCD
     #define EXAMPLE_LCD_PIXEL_CLOCK_HZ      (21 * 1000 * 1000)
 #else
-    #define EXAMPLE_LCD_PIXEL_CLOCK_HZ      (16 * 1000 * 1000)
+    /* 14 MHz (~34 fps) instead of 16: less PSRAM bandwidth for the RGB DMA,
+       which otherwise underruns and shifts the image under load. */
+    #define EXAMPLE_LCD_PIXEL_CLOCK_HZ      (14 * 1000 * 1000)
 #endif
 
 #define EXAMPLE_LCD_BIT_PER_PIXEL       (16)

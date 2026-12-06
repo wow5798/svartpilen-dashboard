@@ -44,6 +44,13 @@ CONFIG_SPIRAM_MEMTEST=n
 # end of ESP PSRAM
 
 #
+# RGB LCD: keep the image from shifting when PSRAM or flash access delays
+# the bounce-buffer DMA (resync every VSYNC, ISR runs during flash writes).
+#
+CONFIG_LCD_RGB_ISR_IRAM_SAFE=y
+CONFIG_LCD_RGB_RESTART_IN_VSYNC=y
+
+#
 # ESP System Settings
 #
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
