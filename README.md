@@ -1,31 +1,193 @@
-| Supported Targets | ESP32-S3 |
-| ----------------- | -------- |
+# Svartpilen 701 ダッシュボード
 
-# LVGL9 Adapter Demo
+Husqvarna Svartpilen 701（2019年式）用のサブメーター。
+Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUから取った情報を表示する。
 
-This example targets the Waveshare `ESP32-S3-Touch-LCD-4.3B` board and runs the official
-`lv_demo_widgets()` demo with:
+| 項目 | 内容 |
+|---|---|
+| ボード | Waveshare ESP32-S3-Touch-LCD-4.3B（B版）。ESP32-S3、PSRAM 8 MB、Flash 16 MB |
+| 表示 | 4.3インチ RGB LCD 800×480、GT911タッチ |
+| UI | LVGL 9（`esp_lvgl_adapter`） |
+| SDK | ESP-IDF 5.5.6 |
+| CAN | TWAI、500 kbit/s、**受信専用（LISTEN ONLY）** |
+| iPhone連携 | BLE（NimBLE）：時刻（CTS）、再生中の曲（AMS）、通知（ANCS）、曲送り（HID） |
+| IMU | MPU-6050（I2C 0x68、STEMMA QT） |
 
-- `LVGL 9`
-- `espressif/esp_lvgl_adapter`
-- RGB panel output
-- GT911 touch input
+## 安全上の約束
 
-## Requirements
+- CANは常に `TWAI_MODE_LISTEN_ONLY`。フレームの送信、ACK、ECUへの書き込みや診断コマンドは一切しない。
+- 基板のCAN終端抵抗（120Ω、DIPスイッチ上段）は**OFF**のまま。車両側に終端は既にある。
+- CAN信号の意味や倍率は、実車ログかユーザーの確認がない限り確定しない。
+- WDTを無効にしたり、タイムアウトを安易に延ばしたりしない。
 
-- ESP-IDF `>= 5.5`
-- Internet access on the first build so the component manager can download dependencies
+詳しくは [CAN_DATASHEET.md](CAN_DATASHEET.md) を参照。
 
-## Build
+## 画面
 
-```bash
-idf.py set-target esp32s3
-idf.py build
-idf.py -p PORT flash monitor
+画面は3枚。メイン画面から左右にスワイプして切り替える。
+
+```
+ [リーン角] ←右スワイプ─ [メイン] ─左スワイプ→ [RIDE HISTORY]
 ```
 
-## Notes
+### メイン画面
 
-- The example keeps the existing `4.3B` RGB, CH422G and GT911 bring-up flow, and only replaces the LVGL porting layer with `esp_lvgl_adapter`.
-- The default panel resolution is `800x480`.
-- Touch is enabled by default. If your panel variant has no touch, set `EXAMPLE_USE_TOUCH` to `0` in `main/waveshare_rgb_lcd_port.h`.
+| 場所 | 表示 | 情報源 |
+|---|---|---|
+| ヘッダー | `SVARTPILEN 701`、燃料計（10セグメント＋残量L）、時計、CAN状態 | 燃料：推定（下記）。時計：iPhone CTS |
+| 通知帯 | 着信中・LINE・着信履歴（スマホ／LINEアイコン付き） | ANCS |
+| ENGINE RPM | 回転数バー、数値 | `0x120` D0-D1 |
+| SPEED | 車速（km/h） | `0x12B` 前輪速 ÷17.49（前輪が0なら後輪） |
+| GEAR | N（緑）、1〜6（オレンジ） | `0x129` D0 上位4bit |
+| COOLANT | 水温（℃） | `0x540`（D0=02）D6-D7 ÷10 |
+| RIDE TIME | 今日の走行時間 | 車速 1 km/h 以上の時間 |
+| THROTTLE | スロットル開度 | `0x120` |
+| DISTANCE | 今日の走行距離 | 車輪速の積分 |
+| 曲名の行 | 再生中の曲名（白）、残り時間 | AMS |
+
+- 燃料計を1.5秒長押しすると給油画面（REFUEL）が開く。実際の給油量を入れて `SET FULL` を押すと満タンになり、燃費係数を学習する。詳しくは [main/README_FUEL_GAUGE.md](main/README_FUEL_GAUGE.md)。
+- 通知表示の詳しい仕様は [main/README_FOOTER_NOTICE.md](main/README_FOOTER_NOTICE.md)。
+
+### リーン角画面（メインから右スワイプ）
+
+- バイクの正面図のワイヤーフレームが、リーン角に合わせて傾く。
+- 左上に現在の角度、下に左右の最大角（MAX）を大きく表示する。
+- ボタン
+  - `MAX RESET`：最大角をリセット（DI0ボタンの短押しでも同じ）
+  - `UPRIGHT`：校正 1。車体をまっすぐ立てて静止させて押す
+  - `LEAN R`：校正 2。車体を右に傾けて押す
+- 校正結果はNVS（`imu` / `cal`）に保存されるので、取り付け向きは問わない。
+
+### RIDE HISTORY（メインから左スワイプ）
+
+1日1行の走行履歴。1ページ9行で、先頭の行が今日（日付がオレンジ）。
+
+| 列 | 内容 |
+|---|---|
+| DATE | 日付 |
+| DISTANCE | 距離（km） |
+| SPEED：AVG km/h | 50 km/h以上で走っている間の平均速度 |
+| SPEED：MAX km/h | 最高速度（約0.5秒で平滑化） |
+| LEAN：AVG L / AVG R | 左右それぞれ、5°以上傾いている間の平均リーン角 |
+| LEAN：MAX L / MAX R | 左右それぞれの最大リーン角 |
+| RIDE TIME | 走行時間（車速 1 km/h 以上）。`1h5m` 形式 |
+
+- リーン角は10 km/h以上の時だけ数える（サイドスタンドや駐車時の傾きを除くため）。
+- 記録が足りない値は `--`。平均速度は1分未満、平均リーン角は10秒未満のとき。
+- 一番下に今月の合計（距離・時間は合計、MAXは月の最大）。
+- 上下スワイプでページ送り、右スワイプでメインに戻る。
+- 行を長押しすると削除の確認が出る。過去の日は削除、今日の行は今日の記録を0に戻す。
+- 距離が100 m未満（0.0 km）の日は記録しない。
+
+## ハードウェア
+
+| 接続 | ピン | 備考 |
+|---|---|---|
+| CAN TX / RX | GPIO15 / GPIO16 | 基板上のトランシーバー。TXは使わない |
+| I2C | GPIO8（SDA）/ GPIO9（SCL） | タッチ、CH422G、MPU-6050で共用 |
+| DI0ボタン | CH422G EXIO0 | DI0とGNDの間に無電圧接点のボタン |
+
+- **DI0ボタン**：短押しで次の曲、0.7秒長押しで前の曲（BLE HID）。リーン角画面を開いている間の短押しは最大角のリセットになる。
+- **電源**：バイクのUSB電源から取る。MacのUSBだけで動かすと画面が上下にずれることがあった。
+- GPIO全体の割り当ては [esp32-s3-touch-lcd-43b-gpio-datasheet.md](esp32-s3-touch-lcd-43b-gpio-datasheet.md) を参照。B無し版とは割り当てが違う。
+
+## iPhoneとの接続
+
+1. iPhoneの 設定 > Bluetooth でダッシュボードとペアリングする。
+2. ペアリング後に出てくる「システム通知を共有」をオンにする（ANCS）。
+3. 以後は自動で再接続し、接続のたびに時刻を合わせる。
+
+専用アプリは不要。時刻が一度も合っていない間は、走行距離・時間を「日付未確定」として貯めておき、時刻が合った時点でその日に足す。
+
+## データの保存
+
+| 保存先 | 内容 | 書き込むタイミング |
+|---|---|---|
+| NVS `trip` / `state` | 今日の距離・時間・速度・リーン角 | 最大60秒ごと（100 m か 60秒分たまったら）、停車5秒後、日付の確定時と変更時 |
+| `history` パーティション（NVS、64 KB） | 1日1キーで過去の日（キー名 `yyyymmdd`） | 日付が変わった時に前日分を1回だけ |
+| NVS `fuel` | 燃料残量、学習した係数 | trip と同じ方針。リセット時は即時 |
+| NVS `imu` / `cal` | IMUの校正 | 校正した時 |
+| NVS `diag` | 異常リセットの回数と最後の原因 | 起動時 |
+| `coredump` パーティション | クラッシュ時のコアダンプ | クラッシュ時 |
+
+保存形式を変えても、古い形式のデータはそのまま読み込める。
+
+## ソース構成
+
+| ファイル | 役割 |
+|---|---|
+| `main/main.c` | メイン画面、スワイプ、各モジュールの起動 |
+| `main/can_bus.c` | TWAI受信（LISTEN ONLY）、スナップショット |
+| `main/can_decoder.c` | RPM・ギア・車輪速・水温などのデコード |
+| `main/can_diag.c` | 診断用：CANのバイト変化をログに出す（`CONFIG_SVARTPILEN_CAN_DIAG_LOG`） |
+| `main/trip_odometer.c` | 今日の距離・時間・速度・リーン角の集計と保存 |
+| `main/ride_history.c` | 日ごとの履歴（`history` パーティション） |
+| `main/history_view.c` | RIDE HISTORY画面 |
+| `main/imu_lean.c` | MPU-6050からリーン角を計算、校正 |
+| `main/lean_view.c` | リーン角画面 |
+| `main/fuel_gauge.c` | 仮想燃料計 |
+| `main/ble_time.c` | BLE接続管理、CTSで時刻合わせ |
+| `main/ble_ams.c` / `ble_ancs.c` / `ble_hid.c` | 曲名、通知、曲送り |
+| `main/di_button.c` | DI0ボタン |
+| `main/sys_diag.c` | リセット原因、スタック・ヒープ残量のログ |
+| `components/waveshare_rgb_lcd_port.c` | LCD・タッチ・I2Cの初期化 |
+
+### リーン角の計算
+
+ジャイロのロール角速度を積分し、ゆっくり基準値に引き寄せる。
+
+- 停車中：加速度から求めた重力の傾き（時定数 0.5秒）
+- 走行中：`atan(車速 × ヨーレート / g)`（時定数 2秒、車速はCANの車輪速）
+
+止まっていて静止しているときは、ジャイロのバイアスも少しずつ補正する。
+
+## ビルドと書き込み
+
+```bash
+source ~/.espressif/v5.5.6/esp-idf/export.sh
+idf.py build
+idf.py -p /dev/cu.usbmodem1101 flash
+```
+
+- Kconfig（`main/Kconfig.projbuild`、`sdkconfig.defaults`）を変えた後は `idf.py reconfigure`。
+- シリアルポートを開くとボードがリセットされる。
+
+### アプリサイズの上限
+
+`CONFIG_SPIRAM_XIP_FROM_PSRAM` でアプリのコードとrodataを起動時にPSRAMへコピーする。
+フレームバッファやLVGLのヒープも同じPSRAMを使うので、**アプリは約3.3 MB以下**に保つ。
+6.7 MBのビルドは、フレームバッファを確保できずに起動を繰り返した（現在は約2.6 MB）。
+大きなフォントや画像を足す前にサイズを確認すること。
+
+### 日本語フォント
+
+曲名と通知は BIZ UDゴシック 28 px、2 bpp（`main/font_jp_title_28.c`）の1つだけを使う。
+`main/generate_jp_title_font.ps1` で生成する（`lv_font_conv`）。
+生成後、`lvgl/lvgl.h` のインクルードを `lvgl.h` に直す。
+
+### 主な設定
+
+| 設定 | 理由 |
+|---|---|
+| `CONFIG_LCD_RGB_RESTART_IN_VSYNC` / `CONFIG_LCD_RGB_ISR_IRAM_SAFE` | Flash書き込み中などに画面がずれないようにする |
+| ピクセルクロック 14 MHz | 同上 |
+| `CONFIG_SVARTPILEN_CAN_BITRATE` | CANの速度（500 kbit/s） |
+| `CONFIG_SVARTPILEN_CAN_DIAG_LOG` | CANのバイト変化ログ（診断用） |
+| `CONFIG_SVARTPILEN_CAN_LOG_12B` / `_540` | 個別IDのログ（通常はオフ） |
+
+## パーティション
+
+| 名前 | 種類 | サイズ |
+|---|---|---|
+| nvs | nvs | 24 KB |
+| phy_init | phy | 4 KB |
+| factory | app | 4 MB |
+| coredump | coredump | 128 KB |
+| history | nvs | 64 KB |
+
+## 未対応・今後の予定
+
+- microSDが届いたら、走行履歴をCSVでSDに書き出す（既存の日も移す）。
+- リーン角の値を実走で確かめる。
+- Googleマップのナビ通知（ANCS）の確認。
+- ウインカーはCANに出ていないので表示しない。

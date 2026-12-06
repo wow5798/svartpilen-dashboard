@@ -17,28 +17,60 @@ LV_FONT_DECLARE(lv_font_dinish_semibold_28);
 #define C_MUTED    0xAAB5C1
 #define C_LINE     0x40505F
 #define C_ORANGE   0xF58212
+#define C_RED      0xE5484D
+#define C_SPEED    0x5BC0EB    /* SPEED columns */
+#define C_LEAN     0xA6D96A    /* LEAN columns */
 
-#define ROWS       11          /* rows per page; page 0 row 0 = today */
-#define ROW_Y0     84
-#define ROW_H      32
-#define COL_DATE_X 24
-#define COL_DIST_R 440         /* right edge of the distance column */
-#define COL_AVG_R  610         /* right edge of the average-speed column */
-#define COL_TIME_R 760         /* right edge of the riding-time column */
+#define ROWS       9           /* rows per page; page 0 row 0 = today */
+#define ROW_Y0     88
+#define ROW_H      40
+#define MONTH_Y    446         /* month total row, in the footer panel */
+#define COL_DATE_X 20
+#define COL_DATE_W 130
+#define TEXT_SIZE  32
+
+#define DEG "\xC2\xB0"
+
+/* Value columns after the date, right aligned. */
+enum { COL_DIST, COL_AVG, COL_TOP, COL_LEAN_L, COL_LEAN_R, COL_PEAK_L, COL_PEAK_R,
+       COL_TIME, COLS };
+
+static const struct {
+    const char *title;
+    int right;   /* right edge */
+    int width;
+    uint32_t color;  /* group colour; 0 = the row's colour */
+} COLUMN[COLS] = {
+    [COL_DIST]   = {"DISTANCE", 210, 100, 0},
+    [COL_AVG]    = {"AVG km/h", 320, 80, C_SPEED},
+    [COL_TOP]    = {"MAX km/h", 405, 80, C_SPEED},
+    [COL_LEAN_L] = {"AVG L", 470, 60, C_LEAN},
+    [COL_LEAN_R] = {"AVG R", 535, 60, C_LEAN},
+    [COL_PEAK_L] = {"MAX L", 600, 60, C_LEAN},
+    [COL_PEAK_R] = {"MAX R", 665, 60, C_LEAN},
+    [COL_TIME]   = {"RIDE TIME", 775, 100, 0},
+};
 
 typedef struct {
     lv_obj_t *date;
-    lv_obj_t *dist;
-    lv_obj_t *avg;
-    lv_obj_t *time;
+    lv_obj_t *cell[COLS];
 } row_t;
 
 static lv_obj_t *s_screen;
 static lv_obj_t *s_back;
 static row_t s_rows[ROWS];
-static lv_obj_t *s_month_label;
+static row_t s_month;
 static lv_obj_t *s_page_label;
 static int s_page;
+
+/* Long-press delete: the date of each shown row (0 = empty), and the
+   confirmation dialog. */
+static uint32_t s_row_date[ROWS];
+static bool s_row_today[ROWS];
+static lv_obj_t *s_confirm;
+static lv_obj_t *s_confirm_text;
+static uint32_t s_delete_date;
+static bool s_delete_today;
 
 static lv_obj_t *make_text(lv_obj_t *parent, const char *text, int x, int y,
                            int w, int h, const lv_font_t *font, uint32_t color,
@@ -55,6 +87,38 @@ static lv_obj_t *make_text(lv_obj_t *parent, const char *text, int x, int y,
     return label;
 }
 
+/* A heading centred over columns first..last: from the left end of the
+   first column's (right-aligned) header text to the last column's right
+   edge. */
+static void make_group_heading(lv_obj_t *parent, const char *text, int first, int last)
+{
+    lv_point_t size;
+    lv_text_get_size(&size, COLUMN[first].title, &lv_font_dinish_semibold_16, 0, 0,
+                     LV_COORD_MAX, LV_TEXT_FLAG_NONE);
+    const int left = COLUMN[first].right - size.x;
+    const int center = (left + COLUMN[last].right) / 2;
+    make_text(parent, text, center - 80, 28, 160, 22, &lv_font_dinish_semibold_16,
+              COLUMN[first].color, LV_TEXT_ALIGN_CENTER);
+}
+
+/* Top of row r. */
+static int row_y(int r)
+{
+    return ROW_Y0 + r * ROW_H;
+}
+
+static void make_row(lv_obj_t *parent, row_t *row, int y, uint32_t color)
+{
+    row->date = make_text(parent, "", COL_DATE_X, y, COL_DATE_W, 26,
+                          &lv_font_dinish_semibold_20, color, LV_TEXT_ALIGN_LEFT);
+    for (int c = 0; c < COLS; c++) {
+        row->cell[c] = make_text(parent, "", COLUMN[c].right - COLUMN[c].width, y,
+                                 COLUMN[c].width, 26, &lv_font_dinish_semibold_20,
+                                 COLUMN[c].color != 0 ? COLUMN[c].color : color,
+                                 LV_TEXT_ALIGN_RIGHT);
+    }
+}
+
 static void set_text(lv_obj_t *label, const char *text)
 {
     if (strcmp(lv_label_get_text(label), text) != 0) {
@@ -68,33 +132,98 @@ static void format_date(uint32_t date, char *out, size_t size)
              date / 10000, (date / 100) % 100, date % 100);
 }
 
-static void format_km(uint32_t meters, char *out, size_t size)
+static void format_lean_avg(float deg_s, uint32_t s, char out[TEXT_SIZE])
 {
-    snprintf(out, size, "%" PRIu32 ".%" PRIu32 " km",
-             meters / 1000, (meters % 1000) / 100);
-}
-
-static void format_time(uint32_t seconds, char *out, size_t size)
-{
-    snprintf(out, size, "%" PRIu32 ":%02" PRIu32, seconds / 3600, (seconds / 60) % 60);
-}
-
-/* Average speed while moving (wheel speed >= 3 km/h): stops and idling
-   do not count. "--" below a minute of moving. */
-static void format_avg(uint32_t meters, uint32_t seconds, char *out, size_t size)
-{
-    if (seconds < 60) {
-        snprintf(out, size, "--");
-        return;
+    if (s >= 10) {
+        snprintf(out, TEXT_SIZE, "%d" DEG, (int)(deg_s / s + 0.5f));
+    } else {
+        snprintf(out, TEXT_SIZE, "--");
     }
-    const uint32_t kmh = (uint32_t)((meters * 3.6) / seconds + 0.5);
-    snprintf(out, size, "%" PRIu32 " km/h", kmh);
+}
+
+/* The value columns of a day (or a month total). */
+static void format_cells(const ride_day_t *day, char cells[COLS][TEXT_SIZE])
+{
+    snprintf(cells[COL_DIST], TEXT_SIZE, "%" PRIu32 ".%" PRIu32 " km",
+             day->meters / 1000, (day->meters % 1000) / 100);
+
+    /* Average speed only while at >= 50 km/h; "--" under a minute of it. */
+    if (day->fast_s >= 60) {
+        snprintf(cells[COL_AVG], TEXT_SIZE, "%" PRIu32,
+                 (uint32_t)((day->fast_m * 3.6) / day->fast_s + 0.5));
+    } else {
+        snprintf(cells[COL_AVG], TEXT_SIZE, "--");
+    }
+
+    if (day->max_kmh > 0.0f) {
+        snprintf(cells[COL_TOP], TEXT_SIZE, "%d", (int)(day->max_kmh + 0.5f));
+    } else {
+        snprintf(cells[COL_TOP], TEXT_SIZE, "--");
+    }
+
+    /* Average lean per side while leaned 5 deg or more to it (at >= 10
+       km/h); "--" with less than 10 s of such leaning. */
+    format_lean_avg(day->lean_l_deg_s, day->lean_l_s, cells[COL_LEAN_L]);
+    format_lean_avg(day->lean_r_deg_s, day->lean_r_s, cells[COL_LEAN_R]);
+
+    /* Largest left / right lean; "--" when none was recorded. */
+    if (day->peak_left > 0.0f || day->peak_right > 0.0f) {
+        snprintf(cells[COL_PEAK_L], TEXT_SIZE, "%d" DEG, (int)(day->peak_left + 0.5f));
+        snprintf(cells[COL_PEAK_R], TEXT_SIZE, "%d" DEG, (int)(day->peak_right + 0.5f));
+    } else {
+        snprintf(cells[COL_PEAK_L], TEXT_SIZE, "--");
+        snprintf(cells[COL_PEAK_R], TEXT_SIZE, "--");
+    }
+
+    /* Riding time as 1h5m, or 5m under an hour. */
+    const uint32_t hours = day->ride_s / 3600;
+    const uint32_t minutes = (day->ride_s / 60) % 60;
+    if (hours > 0) {
+        snprintf(cells[COL_TIME], TEXT_SIZE, "%" PRIu32 "h%" PRIu32 "m", hours, minutes);
+    } else {
+        snprintf(cells[COL_TIME], TEXT_SIZE, "%" PRIu32 "m", minutes);
+    }
+}
+
+static void show_row(row_t *row, const char *date_text, const ride_day_t *day)
+{
+    char cells[COLS][TEXT_SIZE];
+    if (day != NULL) {
+        format_cells(day, cells);
+    } else {
+        memset(cells, 0, sizeof(cells));
+    }
+    set_text(row->date, date_text);
+    for (int c = 0; c < COLS; c++) {
+        set_text(row->cell[c], cells[c]);
+    }
+}
+
+static void today_as_day(const trip_odometer_view_t *today, ride_day_t *out)
+{
+    *out = (ride_day_t){
+        .date = today->date,
+        .meters = (uint32_t)(today->km * 1000.0),
+        .ride_s = today->ride_s,
+        .move_s = today->move_s,
+        .lean_l_deg_s = today->lean_l_deg_s,
+        .lean_l_s = today->lean_l_s,
+        .lean_r_deg_s = today->lean_r_deg_s,
+        .lean_r_s = today->lean_r_s,
+        .peak_left = today->peak_left,
+        .peak_right = today->peak_right,
+        .fast_m = today->fast_m,
+        .fast_s = today->fast_s,
+        .max_kmh = today->max_kmh,
+    };
 }
 
 static void refresh(void)
 {
     trip_odometer_view_t today;
     trip_odometer_get(&today);
+    ride_day_t today_day;
+    today_as_day(&today, &today_day);
 
     const int stored = ride_history_count();
     const int total_rows = stored + 1; /* + today */
@@ -114,62 +243,44 @@ static void refresh(void)
     const int got = ride_history_get(first_day, days, want);
 
     char date_text[40];
-    char dist_text[32];
-    char time_text[24];
-    char avg_text[24];
     int d = 0;
     for (int r = 0; r < ROWS; r++) {
         const bool is_today = first_row == 0 && r == 0;
-        uint32_t color = C_TEXT;
+        const ride_day_t *day = NULL;
+        date_text[0] = '\0';
+        s_row_date[r] = 0;
+        s_row_today[r] = is_today;
         if (is_today) {
             if (today.date_known) {
                 format_date(today.date, date_text, sizeof(date_text));
-                strncat(date_text, "  TODAY", sizeof(date_text) - strlen(date_text) - 1);
             } else {
-                snprintf(date_text, sizeof(date_text), "TODAY");
+                snprintf(date_text, sizeof(date_text), "----/--/--");
             }
-            format_km((uint32_t)(today.km * 1000.0), dist_text, sizeof(dist_text));
-            format_time(today.ride_s, time_text, sizeof(time_text));
-            format_avg((uint32_t)(today.km * 1000.0), today.move_s, avg_text,
-                       sizeof(avg_text));
-            color = C_ORANGE;
+            day = &today_day;
         } else if (d < got) {
             format_date(days[d].date, date_text, sizeof(date_text));
-            format_km(days[d].meters, dist_text, sizeof(dist_text));
-            format_time(days[d].ride_s, time_text, sizeof(time_text));
-            format_avg(days[d].meters, days[d].move_s, avg_text, sizeof(avg_text));
-            d++;
-        } else {
-            date_text[0] = dist_text[0] = time_text[0] = avg_text[0] = '\0';
+            s_row_date[r] = days[d].date;
+            day = &days[d++];
         }
-        set_text(s_rows[r].date, date_text);
-        set_text(s_rows[r].dist, dist_text);
-        set_text(s_rows[r].avg, avg_text);
-        set_text(s_rows[r].time, time_text);
-        lv_obj_set_style_text_color(s_rows[r].date, lv_color_hex(color), LV_PART_MAIN);
+        show_row(&s_rows[r], date_text, day);
+        lv_obj_set_style_text_color(s_rows[r].date,
+                                    lv_color_hex(is_today ? C_ORANGE : C_TEXT),
+                                    LV_PART_MAIN);
     }
 
-    /* This month: stored days + today. */
-    char text[128];
+    /* This month: stored days + today, in the same columns. */
     if (today.date_known) {
-        uint32_t m = 0;
-        uint32_t s = 0;
-        uint32_t mv = 0;
-        ride_history_month_total(today.date / 100, &m, &s, &mv);
-        m += (uint32_t)(today.km * 1000.0);
-        s += today.ride_s;
-        mv += today.move_s;
-        format_km(m, dist_text, sizeof(dist_text));
-        format_time(s, time_text, sizeof(time_text));
-        format_avg(m, mv, avg_text, sizeof(avg_text));
-        snprintf(text, sizeof(text), "%04" PRIu32 "/%02" PRIu32 " TOTAL   %s   AVG %s   %s",
-                 today.date / 10000, (today.date / 100) % 100, dist_text, avg_text,
-                 time_text);
+        ride_day_t month;
+        ride_history_month_total(today.date / 100, &month);
+        ride_history_accumulate(&month, &today_day);
+        snprintf(date_text, sizeof(date_text), "%04" PRIu32 "/%02" PRIu32,
+                 today.date / 10000, (today.date / 100) % 100);
+        show_row(&s_month, date_text, &month);
     } else {
-        snprintf(text, sizeof(text), "MONTH TOTAL: WAITING FOR IPHONE TIME");
+        show_row(&s_month, "----/--", NULL);
     }
-    set_text(s_month_label, text);
 
+    char text[32];
     snprintf(text, sizeof(text), "%d / %d", s_page + 1, pages);
     set_text(s_page_label, text);
 }
@@ -202,10 +313,118 @@ static void gesture_event(lv_event_t *event)
     refresh();
 }
 
+static void close_confirm(void)
+{
+    lv_obj_add_flag(s_confirm, LV_OBJ_FLAG_HIDDEN);
+    s_delete_date = 0;
+    s_delete_today = false;
+}
+
+/* Long press on a row: ask before deleting that day (today: clear its
+   values). */
+static void long_press_event(lv_event_t *event)
+{
+    (void)event;
+    lv_point_t point;
+    lv_indev_get_point(lv_indev_active(), &point);
+    int r = -1;
+    for (int i = 0; i < ROWS; i++) {
+        const int y = row_y(i) - (ROW_H - 26) / 2;
+        if (point.y >= y && point.y < y + ROW_H) {
+            r = i;
+            break;
+        }
+    }
+    if (r < 0 || (!s_row_today[r] && s_row_date[r] == 0)) {
+        return;
+    }
+    s_delete_today = s_row_today[r];
+    s_delete_date = s_row_date[r];
+    char text[64];
+    if (s_delete_today) {
+        snprintf(text, sizeof(text), "CLEAR TODAY'S RECORD?");
+    } else {
+        char date_text[16];
+        format_date(s_delete_date, date_text, sizeof(date_text));
+        snprintf(text, sizeof(text), "DELETE %s?", date_text);
+    }
+    lv_label_set_text(s_confirm_text, text);
+    lv_obj_remove_flag(s_confirm, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void delete_click_event(lv_event_t *event)
+{
+    (void)event;
+    if (s_delete_today) {
+        trip_odometer_clear_today();
+    } else if (s_delete_date != 0) {
+        ride_history_delete(s_delete_date);
+    }
+    close_confirm();
+    refresh();
+}
+
+static void cancel_click_event(lv_event_t *event)
+{
+    (void)event;
+    close_confirm();
+}
+
+static lv_obj_t *make_button(lv_obj_t *parent, const char *text, int x, uint32_t color,
+                             lv_event_cb_t cb)
+{
+    lv_obj_t *button = lv_obj_create(parent);
+    lv_obj_remove_style_all(button);
+    lv_obj_set_pos(button, x, 96);
+    lv_obj_set_size(button, 180, 56);
+    lv_obj_set_style_bg_color(button, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(button, 8, LV_PART_MAIN);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *label = make_text(button, text, 0, 14, 180, 30,
+                                &lv_font_dinish_semibold_28, C_TEXT, LV_TEXT_ALIGN_CENTER);
+    (void)label;
+    return button;
+}
+
+/* Modal: a dim layer that swallows touches, with the question and two
+   buttons. */
+static void create_confirm(lv_obj_t *screen)
+{
+    s_confirm = lv_obj_create(screen);
+    lv_obj_remove_style_all(s_confirm);
+    lv_obj_set_pos(s_confirm, 0, 0);
+    lv_obj_set_size(s_confirm, 800, 480);
+    lv_obj_set_style_bg_color(s_confirm, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_confirm, LV_OPA_60, LV_PART_MAIN);
+    lv_obj_add_flag(s_confirm, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_confirm, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_confirm, LV_OBJ_FLAG_GESTURE_BUBBLE);
+
+    lv_obj_t *box = lv_obj_create(s_confirm);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_pos(box, 180, 150);
+    lv_obj_set_size(box, 440, 180);
+    lv_obj_set_style_bg_color(box, lv_color_hex(C_PANEL), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(box, lv_color_hex(C_LINE), LV_PART_MAIN);
+    lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(box, 12, LV_PART_MAIN);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_confirm_text = make_text(box, "", 0, 30, 440, 34, &lv_font_dinish_semibold_28,
+                               C_TEXT, LV_TEXT_ALIGN_CENTER);
+    make_button(box, "DELETE", 30, C_RED, delete_click_event);
+    make_button(box, "CANCEL", 230, C_LINE, cancel_click_event);
+    lv_obj_add_flag(s_confirm, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void screen_loaded_event(lv_event_t *event)
 {
     (void)event;
     s_page = 0;
+    close_confirm();
     refresh();
 }
 
@@ -225,14 +444,16 @@ lv_obj_t *history_view_create(lv_obj_t *back_screen)
                              &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
 
     /* Column headers and a rule. */
-    make_text(screen, "DATE", COL_DATE_X, 50, 200, 22,
+    make_text(screen, "DATE", COL_DATE_X, 50, COL_DATE_W, 22,
               &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    make_text(screen, "DISTANCE", COL_DIST_R - 200, 50, 200, 22,
-              &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
-    make_text(screen, "AVG SPEED", COL_AVG_R - 160, 50, 160, 22,
-              &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
-    make_text(screen, "RIDE TIME", COL_TIME_R - 200, 50, 200, 22,
-              &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+    for (int c = 0; c < COLS; c++) {
+        make_text(screen, COLUMN[c].title, COLUMN[c].right - COLUMN[c].width, 50,
+                  COLUMN[c].width, 22, &lv_font_dinish_semibold_16,
+                  COLUMN[c].color != 0 ? COLUMN[c].color : C_MUTED, LV_TEXT_ALIGN_RIGHT);
+    }
+    /* Group headings, centred over their columns' header text. */
+    make_group_heading(screen, "SPEED", COL_AVG, COL_TOP);
+    make_group_heading(screen, "LEAN", COL_LEAN_L, COL_PEAK_R);
     lv_obj_t *rule = lv_obj_create(screen);
     lv_obj_remove_style_all(rule);
     lv_obj_set_pos(rule, 16, 76);
@@ -241,18 +462,10 @@ lv_obj_t *history_view_create(lv_obj_t *back_screen)
     lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, LV_PART_MAIN);
 
     for (int r = 0; r < ROWS; r++) {
-        const int y = ROW_Y0 + r * ROW_H;
-        s_rows[r].date = make_text(screen, "", COL_DATE_X, y, 300, 26,
-                                   &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
-        s_rows[r].dist = make_text(screen, "", COL_DIST_R - 200, y, 200, 26,
-                                   &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_RIGHT);
-        s_rows[r].avg = make_text(screen, "", COL_AVG_R - 160, y, 160, 26,
-                                  &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_RIGHT);
-        s_rows[r].time = make_text(screen, "", COL_TIME_R - 140, y, 140, 26,
-                                   &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_RIGHT);
+        make_row(screen, &s_rows[r], row_y(r), C_TEXT);
     }
 
-    /* Month total, footer. */
+    /* Month total: a panel with a row in the same columns. */
     lv_obj_t *footer = lv_obj_create(screen);
     lv_obj_remove_style_all(footer);
     lv_obj_set_pos(footer, 8, 440);
@@ -260,8 +473,7 @@ lv_obj_t *history_view_create(lv_obj_t *back_screen)
     lv_obj_set_style_bg_color(footer, lv_color_hex(C_PANEL), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(footer, LV_OPA_COVER, LV_PART_MAIN);
     lv_obj_set_style_radius(footer, 8, LV_PART_MAIN);
-    s_month_label = make_text(footer, "", 16, 6, 752, 24,
-                              &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    make_row(screen, &s_month, MONTH_Y, C_MUTED);
 
     /* Gesture catcher over everything below the title. */
     lv_obj_t *catcher = lv_obj_create(screen);
@@ -272,6 +484,8 @@ lv_obj_t *history_view_create(lv_obj_t *back_screen)
     lv_obj_remove_flag(catcher, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(catcher, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(catcher, gesture_event, LV_EVENT_GESTURE, NULL);
+    lv_obj_add_event_cb(catcher, long_press_event, LV_EVENT_LONG_PRESSED, NULL);
+    create_confirm(screen);
 
     lv_obj_add_event_cb(screen, screen_loaded_event, LV_EVENT_SCREEN_LOADED, NULL);
     lv_timer_create(update_timer, 1000, NULL);

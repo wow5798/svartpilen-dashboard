@@ -21,9 +21,22 @@ typedef struct {
     uint32_t meters;
     uint32_t ride_s;
     uint32_t move_s;
+    uint32_t lean_l_s;        /* both sides together in the 36-byte v3 */
+    float lean_l_deg_s;
+    uint16_t peak_left_x10;   /* deg * 10 */
+    uint16_t peak_right_x10;
+    uint32_t fast_m;
+    uint32_t fast_s;
+    uint16_t max_kmh_x10;
+    uint16_t reserved;
+    uint32_t lean_r_s;
+    float lean_r_deg_s;
 } stored_day_t;
+_Static_assert(sizeof(stored_day_t) == 44, "stored_day_t layout");
 
 #define STORED_V1_SIZE 8   /* meters + ride_s, before move_s */
+#define STORED_V2_SIZE 12  /* + move_s, before the lean values */
+#define STORED_V3_SIZE 36  /* lean average of both sides together */
 
 /* Sorted newest first. */
 static ride_day_t *s_days;
@@ -91,12 +104,26 @@ esp_err_t ride_history_start(void)
         stored_day_t stored = {0};
         size_t size = sizeof(stored);
         if (nvs_get_blob(handle, info.key, &stored, &size) == ESP_OK &&
-            (size == sizeof(stored) || size == STORED_V1_SIZE)) {
-            s_days[s_count].date = (uint32_t)strtoul(info.key, NULL, 10);
-            s_days[s_count].meters = stored.meters;
-            s_days[s_count].ride_s = stored.ride_s;
-            s_days[s_count].move_s = size == sizeof(stored) ? stored.move_s
-                                                            : stored.ride_s;
+            (size == sizeof(stored) || size == STORED_V3_SIZE || size == STORED_V2_SIZE ||
+             size == STORED_V1_SIZE)) {
+            /* Missing fields read as 0 (calloc'd struct): no lean data. */
+            ride_day_t *day = &s_days[s_count];
+            day->date = (uint32_t)strtoul(info.key, NULL, 10);
+            day->meters = stored.meters;
+            day->ride_s = stored.ride_s;
+            day->move_s = size == STORED_V1_SIZE ? stored.ride_s : stored.move_s;
+            /* v3 had one average for both sides: not split, dropped. */
+            if (size == sizeof(stored)) {
+                day->lean_l_s = stored.lean_l_s;
+                day->lean_l_deg_s = stored.lean_l_deg_s;
+                day->lean_r_s = stored.lean_r_s;
+                day->lean_r_deg_s = stored.lean_r_deg_s;
+            }
+            day->peak_left = stored.peak_left_x10 / 10.0f;
+            day->peak_right = stored.peak_right_x10 / 10.0f;
+            day->fast_m = stored.fast_m;
+            day->fast_s = stored.fast_s;
+            day->max_kmh = stored.max_kmh_x10 / 10.0f;
             s_count++;
         }
         res = nvs_entry_next(&it);
@@ -107,25 +134,50 @@ esp_err_t ride_history_start(void)
     }
     qsort(s_days, (size_t)s_count, sizeof(ride_day_t), compare_newest_first);
     s_ready = true;
+
+    /* Days without distance (shown as 0.0 km) are not kept: drop any that
+       were stored before this rule. */
+    for (int i = s_count - 1; i >= 0; i--) {
+        if (s_days[i].meters < RIDE_HISTORY_MIN_M) {
+            ride_history_delete(s_days[i].date);
+        }
+    }
     ESP_LOGI(TAG, "Loaded %d days", s_count);
     return ESP_OK;
 }
 
-void ride_history_record(uint32_t date, uint32_t meters, uint32_t ride_s,
-                         uint32_t move_s)
+/* Degrees or km/h, x10. */
+static uint16_t deg_x10(float deg)
 {
-    if (!s_ready || date == 0 || (meters == 0 && ride_s == 0)) {
+    const float v = deg * 10.0f + 0.5f;
+    return v <= 0.0f ? 0 : v >= 65535.0f ? 65535 : (uint16_t)v;
+}
+
+void ride_history_record(const ride_day_t *day)
+{
+    if (!s_ready || day->date == 0 || day->meters < RIDE_HISTORY_MIN_M) {
         return;
     }
-    const ride_day_t day = {.date = date, .meters = meters, .ride_s = ride_s,
-                            .move_s = move_s};
     portENTER_CRITICAL(&s_lock);
-    upsert_locked(&day);
+    upsert_locked(day);
     portEXIT_CRITICAL(&s_lock);
 
     char key[16];
-    snprintf(key, sizeof(key), "%08" PRIu32, date);
-    const stored_day_t stored = {.meters = meters, .ride_s = ride_s, .move_s = move_s};
+    snprintf(key, sizeof(key), "%08" PRIu32, day->date);
+    const stored_day_t stored = {
+        .meters = day->meters,
+        .ride_s = day->ride_s,
+        .move_s = day->move_s,
+        .lean_l_s = day->lean_l_s,
+        .lean_l_deg_s = day->lean_l_deg_s,
+        .lean_r_s = day->lean_r_s,
+        .lean_r_deg_s = day->lean_r_deg_s,
+        .peak_left_x10 = deg_x10(day->peak_left),
+        .peak_right_x10 = deg_x10(day->peak_right),
+        .fast_m = day->fast_m,
+        .fast_s = day->fast_s,
+        .max_kmh_x10 = deg_x10(day->max_kmh),
+    };
     nvs_handle_t handle;
     esp_err_t err = nvs_open_from_partition(HISTORY_PARTITION, HISTORY_NAMESPACE,
                                             NVS_READWRITE, &handle);
@@ -140,7 +192,47 @@ void ride_history_record(uint32_t date, uint32_t meters, uint32_t ride_s,
         ESP_LOGW(TAG, "Saving %s failed: %s", key, esp_err_to_name(err));
         return;
     }
-    ESP_LOGI(TAG, "Day %" PRIu32 ": %" PRIu32 " m, %" PRIu32 " s", date, meters, ride_s);
+    ESP_LOGI(TAG, "Day %" PRIu32 ": %" PRIu32 " m, %" PRIu32 " s, lean %" PRIu32
+             " s, peak L %.1f R %.1f", day->date, day->meters, day->ride_s,
+             day->lean_l_s + day->lean_r_s, day->peak_left, day->peak_right);
+}
+
+bool ride_history_delete(uint32_t date)
+{
+    bool found = false;
+    portENTER_CRITICAL(&s_lock);
+    for (int i = 0; i < s_count; i++) {
+        if (s_days[i].date == date) {
+            memmove(&s_days[i], &s_days[i + 1],
+                    sizeof(ride_day_t) * (size_t)(s_count - i - 1));
+            s_count--;
+            found = true;
+            break;
+        }
+    }
+    portEXIT_CRITICAL(&s_lock);
+    if (!found) {
+        return false;
+    }
+
+    char key[16];
+    snprintf(key, sizeof(key), "%08" PRIu32, date);
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open_from_partition(HISTORY_PARTITION, HISTORY_NAMESPACE,
+                                            NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_erase_key(handle, key);
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Deleting %s failed: %s", key, esp_err_to_name(err));
+    } else {
+        ESP_LOGI(TAG, "Deleted day %s", key);
+    }
+    return true;
 }
 
 int ride_history_count(void)
@@ -162,22 +254,37 @@ int ride_history_get(int first, ride_day_t *out, int max)
     return n;
 }
 
-void ride_history_month_total(uint32_t yyyymm, uint32_t *meters, uint32_t *ride_s,
-                              uint32_t *move_s)
+void ride_history_accumulate(ride_day_t *total, const ride_day_t *day)
 {
-    uint32_t m = 0;
-    uint32_t s = 0;
-    uint32_t mv = 0;
+    total->meters += day->meters;
+    total->ride_s += day->ride_s;
+    total->move_s += day->move_s;
+    total->lean_l_s += day->lean_l_s;
+    total->lean_l_deg_s += day->lean_l_deg_s;
+    total->lean_r_s += day->lean_r_s;
+    total->lean_r_deg_s += day->lean_r_deg_s;
+    if (day->peak_left > total->peak_left) {
+        total->peak_left = day->peak_left;
+    }
+    if (day->peak_right > total->peak_right) {
+        total->peak_right = day->peak_right;
+    }
+    total->fast_m += day->fast_m;
+    total->fast_s += day->fast_s;
+    if (day->max_kmh > total->max_kmh) {
+        total->max_kmh = day->max_kmh;
+    }
+}
+
+void ride_history_month_total(uint32_t yyyymm, ride_day_t *total)
+{
+    ride_day_t sum = {.date = yyyymm};
     portENTER_CRITICAL(&s_lock);
     for (int i = 0; i < s_count; i++) {
         if (s_days[i].date / 100 == yyyymm) {
-            m += s_days[i].meters;
-            s += s_days[i].ride_s;
-            mv += s_days[i].move_s;
+            ride_history_accumulate(&sum, &s_days[i]);
         }
     }
     portEXIT_CRITICAL(&s_lock);
-    *meters = m;
-    *ride_s = s;
-    *move_s = mv;
+    *total = sum;
 }

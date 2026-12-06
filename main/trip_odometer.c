@@ -1,10 +1,12 @@
 #include "trip_odometer.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <string.h>
 #include <time.h>
 
 #include "ble_time.h"
+#include "imu_lean.h"
 #include "ride_history.h"
 #include "can_bus.h"
 #include "esp_log.h"
@@ -41,7 +43,7 @@ static const char *TAG = "trip";
 
 #define NVS_NAMESPACE         "trip"
 #define NVS_KEY               "state"
-#define STATE_VERSION         3
+#define STATE_VERSION         5
 
 typedef struct {
     uint16_t version;
@@ -53,12 +55,51 @@ typedef struct {
     uint32_t unsynced_ride_s; /* riding time not yet assigned to a date */
     uint32_t day_move_s;      /* moving time (>= MOVING_KMH) of that date */
     uint32_t unsynced_move_s; /* moving time not yet assigned to a date */
+    float day_lean_deg_s;     /* left lean of that date (see extra_acc_t) */
+    float day_lean_s;
+    float day_peak_left;
+    float day_peak_right;
+    float unsynced_lean_deg_s;
+    float unsynced_lean_s;
+    float unsynced_peak_left;
+    float unsynced_peak_right;
+    float day_fast_m;         /* distance / time at >= FAST_KMH */
+    float day_fast_s;
+    float day_max_kmh;
+    float unsynced_fast_m;
+    float unsynced_fast_s;
+    float unsynced_max_kmh;
+    float day_lean_r_deg_s;   /* v5: day_lean_* above are the left side */
+    float day_lean_r_s;
+    float unsynced_lean_r_deg_s;
+    float unsynced_lean_r_s;
 } trip_state_t;
+_Static_assert(sizeof(trip_state_t) == 104, "trip_state_t v5 layout");
 
 /* Version 1 (distance only) is still loaded, with riding time 0. */
 #define STATE_V1_SIZE         16
 #define STATE_V2_SIZE         24
+#define STATE_V3_SIZE         32
+#define STATE_V4_SIZE         88      /* one lean average for both sides */
 #define MOVING_KMH            3.0     /* moving time counts at or above this */
+#define RIDING_KMH            1.0     /* riding time counts at or above this */
+#define LEAN_MIN_KMH          10.0    /* lean counts at or above this speed */
+#define LEAN_AVG_MIN_DEG      5.0f    /* average lean: only while leaned this much */
+#define FAST_KMH              50.0    /* average speed: only at or above this */
+#define MAX_SPEED_ALPHA       0.2     /* smoothing (100 ms steps) for the day's max */
+
+/* Lean and speed figures of a day (or of the unsynced bucket). */
+typedef struct {
+    double l_deg_s;    /* per side: integral of the lean while >= LEAN_AVG_MIN_DEG */
+    double l_s;        /* per side: time leaned >= LEAN_AVG_MIN_DEG */
+    double r_deg_s;
+    double r_s;
+    float peak_left;
+    float peak_right;
+    double fast_m;     /* distance at >= FAST_KMH */
+    double fast_s;     /* time at >= FAST_KMH */
+    float max_kmh;     /* top speed (smoothed) */
+} extra_acc_t;
 
 /* Owned by the trip task only (written before the task starts, then only
    by the task). */
@@ -69,7 +110,23 @@ static double s_day_ride_s;
 static double s_unsynced_ride_s;
 static double s_day_move_s;
 static double s_unsynced_move_s;
+static extra_acc_t s_day_extra;
+static extra_acc_t s_unsynced_extra;
 static bool s_date_known;
+static volatile bool s_clear_request;
+
+static void extra_merge(extra_acc_t *into, const extra_acc_t *from)
+{
+    into->l_deg_s += from->l_deg_s;
+    into->l_s += from->l_s;
+    into->r_deg_s += from->r_deg_s;
+    into->r_s += from->r_s;
+    into->peak_left = fmaxf(into->peak_left, from->peak_left);
+    into->peak_right = fmaxf(into->peak_right, from->peak_right);
+    into->fast_m += from->fast_m;
+    into->fast_s += from->fast_s;
+    into->max_kmh = fmaxf(into->max_kmh, from->max_kmh);
+}
 
 /* Published copy for the UI. Only plain copies happen under s_mux. */
 static trip_odometer_view_t s_view;
@@ -84,6 +141,15 @@ static void publish_view(void)
         .km = (s_day_m + s_unsynced_m) / 1000.0,
         .ride_s = (uint32_t)(s_day_ride_s + s_unsynced_ride_s),
         .move_s = (uint32_t)(s_day_move_s + s_unsynced_move_s),
+        .lean_l_deg_s = (float)(s_day_extra.l_deg_s + s_unsynced_extra.l_deg_s),
+        .lean_l_s = (uint32_t)(s_day_extra.l_s + s_unsynced_extra.l_s),
+        .lean_r_deg_s = (float)(s_day_extra.r_deg_s + s_unsynced_extra.r_deg_s),
+        .lean_r_s = (uint32_t)(s_day_extra.r_s + s_unsynced_extra.r_s),
+        .peak_left = fmaxf(s_day_extra.peak_left, s_unsynced_extra.peak_left),
+        .peak_right = fmaxf(s_day_extra.peak_right, s_unsynced_extra.peak_right),
+        .fast_m = (uint32_t)(s_day_extra.fast_m + s_unsynced_extra.fast_m),
+        .fast_s = (uint32_t)(s_day_extra.fast_s + s_unsynced_extra.fast_s),
+        .max_kmh = fmaxf(s_day_extra.max_kmh, s_unsynced_extra.max_kmh),
     };
     portENTER_CRITICAL(&s_mux);
     s_view = view;
@@ -117,10 +183,12 @@ static void load_state(void)
     const esp_err_t err = nvs_get_blob(handle, NVS_KEY, &state, &size);
     nvs_close(handle);
 
-    const bool v3 = size == sizeof(state) && state.version == STATE_VERSION;
+    const bool v5 = size == sizeof(state) && state.version == STATE_VERSION;
+    const bool v4 = size == STATE_V4_SIZE && state.version == 4;
+    const bool v3 = size == STATE_V3_SIZE && state.version == 3;
     const bool v2 = size == STATE_V2_SIZE && state.version == 2;
     const bool v1 = size == STATE_V1_SIZE && state.version == 1;
-    if (err != ESP_OK || (!v1 && !v2 && !v3)) {
+    if (err != ESP_OK || (!v1 && !v2 && !v3 && !v4 && !v5)) {
         ESP_LOGW(TAG, "Saved trip state not usable (%s, size=%u)",
                  esp_err_to_name(err), (unsigned int)size);
         return;
@@ -133,8 +201,32 @@ static void load_state(void)
     /* Before v3 there was no moving time: start it from the riding time
        (engine on), which keeps that day's average a little low instead of
        absurdly high. */
-    s_day_move_s = v3 ? state.day_move_s : s_day_ride_s;
-    s_unsynced_move_s = v3 ? state.unsynced_move_s : s_unsynced_ride_s;
+    s_day_move_s = v1 || v2 ? s_day_ride_s : state.day_move_s;
+    s_unsynced_move_s = v1 || v2 ? s_unsynced_ride_s : state.unsynced_move_s;
+    /* Before v4: no lean or speed figures (the memset struct reads 0).
+       v4 had one lean average for both sides: not split, dropped. */
+    s_day_extra = (extra_acc_t){
+        .l_deg_s = v5 ? state.day_lean_deg_s : 0.0,
+        .l_s = v5 ? state.day_lean_s : 0.0,
+        .r_deg_s = state.day_lean_r_deg_s,
+        .r_s = state.day_lean_r_s,
+        .peak_left = state.day_peak_left,
+        .peak_right = state.day_peak_right,
+        .fast_m = state.day_fast_m,
+        .fast_s = state.day_fast_s,
+        .max_kmh = state.day_max_kmh,
+    };
+    s_unsynced_extra = (extra_acc_t){
+        .l_deg_s = v5 ? state.unsynced_lean_deg_s : 0.0,
+        .l_s = v5 ? state.unsynced_lean_s : 0.0,
+        .r_deg_s = state.unsynced_lean_r_deg_s,
+        .r_s = state.unsynced_lean_r_s,
+        .peak_left = state.unsynced_peak_left,
+        .peak_right = state.unsynced_peak_right,
+        .fast_m = state.unsynced_fast_m,
+        .fast_s = state.unsynced_fast_s,
+        .max_kmh = state.unsynced_max_kmh,
+    };
     ESP_LOGI(TAG, "Restored (v%u): date=%" PRIu32 " day=%" PRIu32 " m/%" PRIu32
              " s unsynced=%" PRIu32 " m/%" PRIu32 " s",
              state.version, state.date, state.day_m, (uint32_t)s_day_ride_s,
@@ -154,6 +246,24 @@ static bool save_state(void)
         .unsynced_ride_s = (uint32_t)s_unsynced_ride_s,
         .day_move_s = (uint32_t)s_day_move_s,
         .unsynced_move_s = (uint32_t)s_unsynced_move_s,
+        .day_lean_deg_s = (float)s_day_extra.l_deg_s,
+        .day_lean_s = (float)s_day_extra.l_s,
+        .day_lean_r_deg_s = (float)s_day_extra.r_deg_s,
+        .day_lean_r_s = (float)s_day_extra.r_s,
+        .day_peak_left = s_day_extra.peak_left,
+        .day_peak_right = s_day_extra.peak_right,
+        .unsynced_lean_deg_s = (float)s_unsynced_extra.l_deg_s,
+        .unsynced_lean_s = (float)s_unsynced_extra.l_s,
+        .unsynced_lean_r_deg_s = (float)s_unsynced_extra.r_deg_s,
+        .unsynced_lean_r_s = (float)s_unsynced_extra.r_s,
+        .unsynced_peak_left = s_unsynced_extra.peak_left,
+        .unsynced_peak_right = s_unsynced_extra.peak_right,
+        .day_fast_m = (float)s_day_extra.fast_m,
+        .day_fast_s = (float)s_day_extra.fast_s,
+        .day_max_kmh = s_day_extra.max_kmh,
+        .unsynced_fast_m = (float)s_unsynced_extra.fast_m,
+        .unsynced_fast_s = (float)s_unsynced_extra.fast_s,
+        .unsynced_max_kmh = s_unsynced_extra.max_kmh,
     };
 
     nvs_handle_t handle;
@@ -221,6 +331,73 @@ static bool engine_running(uint32_t now_ms)
            (uint32_t)(now_ms - data.last_rpm_nonzero_ms) <= RPM_RUNNING_HOLD_MS;
 }
 
+/* The saved day is over: keep it in the history. */
+static void record_day(void)
+{
+    const ride_day_t day = {
+        .date = s_date,
+        .meters = (uint32_t)s_day_m,
+        .ride_s = (uint32_t)s_day_ride_s,
+        .move_s = (uint32_t)s_day_move_s,
+        .lean_l_deg_s = (float)s_day_extra.l_deg_s,
+        .lean_l_s = (uint32_t)s_day_extra.l_s,
+        .lean_r_deg_s = (float)s_day_extra.r_deg_s,
+        .lean_r_s = (uint32_t)s_day_extra.r_s,
+        .peak_left = s_day_extra.peak_left,
+        .peak_right = s_day_extra.peak_right,
+        .fast_m = (uint32_t)s_day_extra.fast_m,
+        .fast_s = (uint32_t)s_day_extra.fast_s,
+        .max_kmh = s_day_extra.max_kmh,
+    };
+    ride_history_record(&day);
+}
+
+/* Lean while riding at >= LEAN_MIN_KMH: peaks, and the time and |angle|
+   integral while leaned LEAN_AVG_MIN_DEG or more (straight riding is left
+   out of the average). Standstill is skipped: side stand, parking tilt. */
+static void add_lean(double kmh, double dt_s)
+{
+    if (kmh < LEAN_MIN_KMH) {
+        return;
+    }
+    imu_lean_view_t imu;
+    imu_lean_get(&imu);
+    if (!imu.valid) {
+        return;
+    }
+    extra_acc_t *acc = s_date_known ? &s_day_extra : &s_unsynced_extra;
+    const float deg = imu.lean_deg;
+    if (deg > acc->peak_right) {
+        acc->peak_right = deg;
+    } else if (-deg > acc->peak_left) {
+        acc->peak_left = -deg;
+    }
+    if (deg >= LEAN_AVG_MIN_DEG) {
+        acc->r_deg_s += deg * dt_s;
+        acc->r_s += dt_s;
+    } else if (deg <= -LEAN_AVG_MIN_DEG) {
+        acc->l_deg_s += -deg * dt_s;
+        acc->l_s += dt_s;
+    }
+}
+
+/* Speed figures: distance and time at >= FAST_KMH for the average, and
+   the top speed after light smoothing (a single odd 0x12B value is not a
+   record). */
+static void add_speed(double kmh, double delta_m, double dt_s)
+{
+    static double smoothed;
+    smoothed += (kmh - smoothed) * MAX_SPEED_ALPHA;
+    extra_acc_t *acc = s_date_known ? &s_day_extra : &s_unsynced_extra;
+    if (smoothed > acc->max_kmh) {
+        acc->max_kmh = (float)smoothed;
+    }
+    if (kmh >= FAST_KMH) {
+        acc->fast_m += delta_m;
+        acc->fast_s += dt_s;
+    }
+}
+
 /* Assigns the date once the clock is synced, and starts a new day at
    midnight. Returns true when the state should be saved now. */
 static bool update_date(void)
@@ -235,15 +412,16 @@ static bool update_date(void)
             s_day_m += s_unsynced_m;
             s_day_ride_s += s_unsynced_ride_s;
             s_day_move_s += s_unsynced_move_s;
+            extra_merge(&s_day_extra, &s_unsynced_extra);
         } else {
             ESP_LOGI(TAG, "New day %" PRIu32 " (saved day %" PRIu32 ")", today, s_date);
-            /* The saved day is over: keep it in the history. */
-            ride_history_record(s_date, (uint32_t)s_day_m, (uint32_t)s_day_ride_s,
-                                (uint32_t)s_day_move_s);
+            record_day();
             s_day_m = s_unsynced_m;
             s_day_ride_s = s_unsynced_ride_s;
             s_day_move_s = s_unsynced_move_s;
+            s_day_extra = s_unsynced_extra;
         }
+        s_unsynced_extra = (extra_acc_t){0};
         s_unsynced_m = 0.0;
         s_unsynced_ride_s = 0.0;
         s_unsynced_move_s = 0.0;
@@ -255,12 +433,12 @@ static bool update_date(void)
     if (today != s_date) {
         ESP_LOGI(TAG, "Midnight: day %" PRIu32 " ended at %.0f m, %.0f s",
                  s_date, s_day_m, s_day_ride_s);
-        ride_history_record(s_date, (uint32_t)s_day_m, (uint32_t)s_day_ride_s,
-                            (uint32_t)s_day_move_s);
+        record_day();
         s_date = today;
         s_day_m = 0.0;
         s_day_ride_s = 0.0;
         s_day_move_s = 0.0;
+        s_day_extra = (extra_acc_t){0};
         return true;
     }
     return false;
@@ -280,6 +458,22 @@ static void trip_task(void *argument)
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(TRIP_TASK_PERIOD_MS));
 
+        if (s_clear_request) {
+            s_clear_request = false;
+            ESP_LOGI(TAG, "Clearing today (%.0f m, %.0f s)", s_day_m + s_unsynced_m,
+                     s_day_ride_s + s_unsynced_ride_s);
+            s_day_m = s_unsynced_m = 0.0;
+            s_day_ride_s = s_unsynced_ride_s = 0.0;
+            s_day_move_s = s_unsynced_move_s = 0.0;
+            s_day_extra = (extra_acc_t){0};
+            s_unsynced_extra = (extra_acc_t){0};
+            save_state();
+            publish_view();
+            saved_total_m = 0.0;
+            saved_ride_s = 0.0;
+            moved_since_save = false;
+        }
+
         const int64_t now_us = esp_timer_get_time();
         double dt_s = (double)(now_us - last_us) / 1e6;
         last_us = now_us;
@@ -291,7 +485,9 @@ static void trip_task(void *argument)
         const double kmh = current_speed_kmh(now_ms);
         const double delta_m = kmh / 3.6 * dt_s;
         const bool running = engine_running(now_ms);
-        const double delta_ride_s = running ? dt_s : 0.0;
+        /* Riding time: wheel speed >= RIDING_KMH (idling does not count;
+           the engine state is still used for the stop save below). */
+        const double delta_ride_s = kmh >= RIDING_KMH ? dt_s : 0.0;
         const double delta_move_s = kmh >= MOVING_KMH ? dt_s : 0.0;
 
         const bool save_now = update_date();
@@ -304,6 +500,8 @@ static void trip_task(void *argument)
             s_unsynced_ride_s += delta_ride_s;
             s_unsynced_move_s += delta_move_s;
         }
+        add_lean(kmh, dt_s);
+        add_speed(kmh, delta_m, dt_s);
         const double total_m = s_day_m + s_unsynced_m;
         const double total_ride_s = s_day_ride_s + s_unsynced_ride_s;
         publish_view();
@@ -333,6 +531,11 @@ static void trip_task(void *argument)
             moved_since_save = false;
         }
     }
+}
+
+void trip_odometer_clear_today(void)
+{
+    s_clear_request = true;
 }
 
 void trip_odometer_get(trip_odometer_view_t *view)
