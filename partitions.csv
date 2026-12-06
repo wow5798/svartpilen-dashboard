@@ -8,3 +8,6 @@ phy_init, data, phy,     0xf000,  0x1000,
 factory,  app,  factory, 0x10000, 4M,
 # Crash core dump (ESP_COREDUMP_ENABLE_TO_FLASH); read with idf.py coredump-info.
 coredump, data, coredump, ,       128K,
+# Daily ride history (one NVS key per day), separate from the small main
+# nvs partition. Added at the end so earlier offsets do not move.
+history,  data, nvs,     ,        64K,

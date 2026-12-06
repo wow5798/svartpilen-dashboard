@@ -26,7 +26,7 @@ config SVARTPILEN_CAN_BITRATE
 
 config SVARTPILEN_CAN_LOG_12B
     bool "Log 0x12B (lean/tilt candidate) for diagnosis"
-    default y
+    default n
     help
         Temporary diagnostic. Logs the latest 0x12B frame at most every
         250 ms (not per frame) so lean/tilt bytes can be checked on the
@@ -34,11 +34,22 @@ config SVARTPILEN_CAN_LOG_12B
 
 config SVARTPILEN_CAN_LOG_540
     bool "Log 0x540 (coolant candidate) for diagnosis"
-    default y
+    default n
     help
         Temporary diagnostic. Logs the latest 0x540 frame of each mux
         (D0 = 0x02 and 0x04) once per second (not per frame) so the coolant
         bytes can be checked while the engine warms up. Turn off once the
         coolant source is confirmed.
+
+config SVARTPILEN_CAN_DIAG_LOG
+    bool "Log CAN byte changes for diagnosis"
+    default y
+    help
+        Temporary diagnostic. Logs a frame whenever one of its bytes
+        changes (per ID, 0x540/0x541 per D0 mux), at most every 300 ms per
+        ID, from a separate low-priority task. Decoded, continuously
+        changing bytes (RPM, throttle, wheel speed, coolant) and D7
+        counters do not trigger a line. Use it to find which byte reacts
+        to brake, side stand, clutch, switches and so on.
 
 endmenu

@@ -12,11 +12,13 @@
 #include "ble_ancs.h"
 #include "ble_time.h"
 #include "can_bus.h"
-#include "can_unknown.h"
 #include "di_button.h"
 #include "fuel_gauge.h"
+#include "history_view.h"
+#include "imu_lean.h"
 #include "lean_view.h"
 #include "sys_diag.h"
+#include "ride_history.h"
 #include "trip_odometer.h"
 #include "esp_lv_adapter.h"
 #include "lvgl.h"
@@ -62,7 +64,6 @@ static const char *TAG = "svartpilen_ui";
 
 /* Provisional freshness limits (not yet derived from vehicle log timing). */
 #define RPM_HOLD_MS        500U   /* last non-zero 0x120 RPM candidate */
-#define LEAN_TIMEOUT_MS    500U   /* 0x12B lean/tilt (raw test) */
 #define GEAR_TIMEOUT_MS    300U   /* 0x129 */
 #define COOLANT_TIMEOUT_MS 2000U  /* 0x540 D0 == 0x02 */
 #define THROTTLE_TIMEOUT_MS 300U  /* 0x120 D2 */
@@ -117,23 +118,10 @@ static lv_obj_t *fuel_added_value;
 static float fuel_added_shown;
 static uint32_t fuel_press_ms;
 
-/* Screens and the unknown-bytes screen (swipe left / right). */
+/* Screens: dashboard, ride history (swipe left), lean angle (swipe right). */
 static lv_obj_t *dash_screen;
-static lv_obj_t *unknown_screen;
+static lv_obj_t *history_screen;
 static lv_obj_t *lean_screen;
-/* One label per field at a fixed x offset, so the columns align
-   exactly despite the proportional font. */
-#define UNKNOWN_FIELDS 7
-static lv_obj_t *unknown_cells[CAN_UNKNOWN_TRACKED_COUNT][UNKNOWN_FIELDS];
-static const int UNKNOWN_COL_OFF[UNKNOWN_FIELDS] = {
-    0, 44, 82, 126, 170, 214, 262,
-};
-static lv_obj_t *unknown_fps_label;
-static lv_obj_t *unknown_other_label;
-static char unknown_row_cache[CAN_UNKNOWN_TRACKED_COUNT][128];
-static int unknown_row_flash[CAN_UNKNOWN_TRACKED_COUNT];
-static char unknown_fps_cache[48];
-static char unknown_other_cache[512];
 static lv_obj_t *rpm_value;
 static int rpm_lit_count = -1;
 
@@ -418,8 +406,8 @@ static void fuel_touch_event(lv_event_t *event)
     }
 }
 
-/* Left swipe on the dashboard (below the header) opens the
-   unknown-bytes screen, a right swipe the lean-angle screen. Ignored
+/* Left swipe on the dashboard (below the header) opens the ride
+   history screen, a right swipe the lean-angle screen. Ignored
    while the refuel overlay is open. */
 static void dash_gesture_event(lv_event_t *event)
 {
@@ -430,10 +418,36 @@ static void dash_gesture_event(lv_event_t *event)
         return;
     }
     const lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
-    if (unknown_screen != NULL && dir == LV_DIR_LEFT) {
-        lv_screen_load(unknown_screen);
+    if (history_screen != NULL && dir == LV_DIR_LEFT) {
+        lv_screen_load(history_screen);
     } else if (lean_screen != NULL && dir == LV_DIR_RIGHT) {
         lv_screen_load(lean_screen);
+    }
+}
+
+/* True while the lean screen is shown (set in the LVGL task, read by the
+   DI0 button task). */
+static atomic_bool lean_screen_active;
+
+/* DI0 short press on the lean screen resets the peak lean instead of
+   sending "next track". */
+static bool di0_short_press(void)
+{
+    if (!atomic_load(&lean_screen_active)) {
+        return false;
+    }
+    imu_lean_reset_peaks();
+    return true;
+}
+
+/* Lean screen calibration buttons: user data = imu_cal_step_t. */
+static void lean_cal_event(lv_event_t *event)
+{
+    const intptr_t action = (intptr_t)lv_event_get_user_data(event);
+    if (action == 3) {
+        imu_lean_reset_peaks();
+    } else {
+        imu_lean_calibrate((imu_cal_step_t)action);
     }
 }
 
@@ -629,192 +643,6 @@ static void create_dashboard(void)
     lv_screen_load(screen);
 }
 
-static void unknown_reset_event(lv_event_t *event)
-{
-    if (lv_event_get_code(event) == LV_EVENT_CLICKED) {
-        can_unknown_reset();
-    }
-}
-
-/* Right swipe returns to the dashboard. */
-static void unknown_gesture_event(lv_event_t *event)
-{
-    if (lv_event_get_code(event) != LV_EVENT_GESTURE) {
-        return;
-    }
-    if (lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_RIGHT &&
-        dash_screen != NULL) {
-        lv_screen_load(dash_screen);
-    }
-}
-
-static void create_unknown_screen(void)
-{
-    lv_obj_t *screen = lv_obj_create(NULL);
-    unknown_screen = screen;
-    lv_obj_remove_style_all(screen);
-    lv_obj_remove_flag(screen, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_set_style_bg_color(screen, lv_color_hex(C_BG), LV_PART_MAIN);
-    lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_scrollbar_mode(screen, LV_SCROLLBAR_MODE_OFF);
-
-    make_label(screen, "UNKNOWN BYTES", 16, 8, 300, 26,
-               &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
-    unknown_fps_label = make_label(screen, "", 400, 12, 262, 20,
-                                   &lv_font_dinish_semibold_16, C_MUTED,
-                                   LV_TEXT_ALIGN_RIGHT);
-    lv_obj_t *reset_btn = make_box(screen, 678, 6, 106, 28, C_PANEL_ALT, 8);
-    lv_obj_add_flag(reset_btn, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(reset_btn, unknown_reset_event, LV_EVENT_CLICKED,
-                        NULL);
-    lv_obj_t *reset_label = lv_label_create(reset_btn);
-    lv_label_set_text(reset_label, "RESET");
-    lv_obj_set_style_text_font(reset_label, &lv_font_dinish_semibold_16,
-                               LV_PART_MAIN);
-    lv_obj_set_style_text_color(reset_label, lv_color_hex(C_TEXT),
-                                LV_PART_MAIN);
-    lv_obj_center(reset_label);
-
-    /* Two columns of 21 rows, one label per field at fixed offsets:
-       the headers and the values line up exactly. */
-    static const char *const headers[UNKNOWN_FIELDS] = {
-        "ID", "D", "CUR", "MIN", "MAX", "RNG", "CHG",
-    };
-    static const int widths[UNKNOWN_FIELDS] = {
-        40, 34, 40, 40, 40, 40, 120,
-    };
-    for (int col = 0; col < 2; col++) {
-        for (int f = 0; f < UNKNOWN_FIELDS; f++) {
-            make_label(screen, headers[f],
-                       16 + col * 392 + UNKNOWN_COL_OFF[f], 35, widths[f],
-                       19, &lv_font_dinish_semibold_16, C_MUTED,
-                       LV_TEXT_ALIGN_LEFT);
-        }
-    }
-    for (int i = 0; i < CAN_UNKNOWN_TRACKED_COUNT; i++) {
-        const int col = i / 21;
-        const int row = i % 21;
-        for (int f = 0; f < UNKNOWN_FIELDS; f++) {
-            unknown_cells[i][f] =
-                make_label(screen, "", 16 + col * 392 + UNKNOWN_COL_OFF[f],
-                           54 + row * 19, widths[f], 19,
-                           &lv_font_dinish_semibold_16, C_TEXT,
-                           LV_TEXT_ALIGN_LEFT);
-        }
-    }
-    /* One line below the grid; scrolls when the ID list is longer. */
-    unknown_other_label = make_label(screen, "", 16, 456, 768, 20,
-                                     &lv_font_dinish_semibold_16, C_MUTED,
-                                     LV_TEXT_ALIGN_LEFT);
-    lv_label_set_long_mode(unknown_other_label,
-                           LV_LABEL_LONG_SCROLL_CIRCULAR);
-
-    /* Gesture catcher below the header (RESET stays clickable): a right
-       swipe returns to the dashboard. */
-    lv_obj_t *catcher = lv_obj_create(screen);
-    lv_obj_remove_style_all(catcher);
-    lv_obj_set_pos(catcher, 0, 36);
-    lv_obj_set_size(catcher, 800, 444);
-    lv_obj_add_flag(catcher, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_remove_flag(catcher, LV_OBJ_FLAG_SCROLLABLE);
-    /* Children bubble gestures to the parent by default; keep the
-       swipe on the catcher so its callback receives it. */
-    lv_obj_remove_flag(catcher, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_add_event_cb(catcher, unknown_gesture_event, LV_EVENT_GESTURE,
-                        NULL);
-}
-
-/* Runs in the LVGL task. Refreshes the unknown-bytes screen at 5 Hz,
-   and only while it is the active screen. A row flashes orange for
-   1.5 s after its byte changes, so changes can be spotted at a stop
-   without staring at the screen while riding. */
-static void unknown_ui_update(lv_timer_t *timer)
-{
-    (void)timer;
-    if (unknown_screen == NULL || lv_screen_active() != unknown_screen) {
-        return;
-    }
-
-    can_unknown_view_t view;
-    can_unknown_get(&view);
-    const uint32_t now_ms = esp_log_timestamp();
-
-    char fps_text[48];
-    snprintf(fps_text, sizeof(fps_text), "%u FPS  TOTAL %u",
-             (unsigned int)view.frames_per_sec,
-             (unsigned int)view.total_frames);
-    if (strcmp(fps_text, unknown_fps_cache) != 0) {
-        strcpy(unknown_fps_cache, fps_text);
-        lv_label_set_text(unknown_fps_label, fps_text);
-    }
-
-    for (int i = 0; i < CAN_UNKNOWN_TRACKED_COUNT; i++) {
-        const can_unknown_byte_t *byte = &view.bytes[i];
-        char fields[UNKNOWN_FIELDS][16];
-        char row[128];
-        snprintf(fields[0], sizeof(fields[0]), "%03X",
-                 (unsigned int)byte->id);
-        snprintf(fields[1], sizeof(fields[1]), "D%u",
-                 (unsigned int)byte->index);
-        if (byte->seen) {
-            snprintf(fields[2], sizeof(fields[2]), "%02X",
-                     (unsigned int)byte->cur);
-            snprintf(fields[3], sizeof(fields[3]), "%02X",
-                     (unsigned int)byte->min);
-            snprintf(fields[4], sizeof(fields[4]), "%02X",
-                     (unsigned int)byte->max);
-            snprintf(fields[5], sizeof(fields[5]), "%02X",
-                     (unsigned int)(byte->max - byte->min));
-            snprintf(fields[6], sizeof(fields[6]), "%u",
-                     (unsigned int)byte->changes);
-        } else {
-            for (int f = 2; f < UNKNOWN_FIELDS - 1; f++) {
-                strcpy(fields[f], "--");
-            }
-            strcpy(fields[6], "0");
-        }
-        /* One combined cache string per row; the labels are only
-           rewritten when any field changed. */
-        snprintf(row, sizeof(row), "%s %s %s %s %s %s %s", fields[0],
-                 fields[1], fields[2], fields[3], fields[4], fields[5],
-                 fields[6]);
-        if (strcmp(row, unknown_row_cache[i]) != 0) {
-            strcpy(unknown_row_cache[i], row);
-            for (int f = 0; f < UNKNOWN_FIELDS; f++) {
-                lv_label_set_text(unknown_cells[i][f], fields[f]);
-            }
-        }
-        const bool flash = byte->seen && byte->changes > 0 &&
-                           (uint32_t)(now_ms - byte->last_change_ms) <=
-                               1500U;
-        const int want = flash ? 1 : 0;
-        if (want != unknown_row_flash[i]) {
-            unknown_row_flash[i] = want;
-            for (int f = 0; f < UNKNOWN_FIELDS; f++) {
-                lv_obj_set_style_text_color(
-                    unknown_cells[i][f],
-                    lv_color_hex(flash ? C_ORANGE : C_TEXT), LV_PART_MAIN);
-            }
-        }
-    }
-
-    char other[512];
-    int pos = snprintf(other, sizeof(other), "OTHER IDS: ");
-    if (view.other_count == 0) {
-        pos += snprintf(other + pos, sizeof(other) - (size_t)pos, "-");
-    }
-    for (int i = 0; i < view.other_count && pos > 0 &&
-                    (size_t)pos < sizeof(other); i++) {
-        pos += snprintf(other + pos, sizeof(other) - (size_t)pos,
-                        "%03X(%u) ", (unsigned int)view.other_ids[i].id,
-                        (unsigned int)view.other_ids[i].count);
-    }
-    if (strcmp(other, unknown_other_cache) != 0) {
-        strcpy(unknown_other_cache, other);
-        lv_label_set_text(unknown_other_label, other);
-    }
-}
-
 static bool is_fresh(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms)
 {
     return (uint32_t)(now_ms - last_rx_ms) <= timeout_ms;
@@ -896,11 +724,15 @@ static void can_ui_update(lv_timer_t *timer)
     const bool throttle_valid = data.seen_120 &&
         is_fresh(now_ms, data.last_rx_120_ms, THROTTLE_TIMEOUT_MS);
 
-    /* Lean screen (only while shown): raw 0x12B lean/tilt, unconfirmed. */
-    if (lean_screen != NULL && lv_screen_active() == lean_screen) {
-        const bool lean_fresh = data.seen_12b &&
-            is_fresh(now_ms, data.last_rx_12b_ms, LEAN_TIMEOUT_MS);
-        lean_view_set_raw(lean_fresh, data.lean_raw, data.tilt_raw);
+    /* Lean screen (only while shown): MPU-6050 lean angle. */
+    atomic_store(&lean_screen_active,
+                 lean_screen != NULL && lv_screen_active() == lean_screen);
+    if (atomic_load(&lean_screen_active)) {
+        imu_lean_view_t imu;
+        imu_lean_get(&imu);
+        lean_view_set(imu.valid, imu.lean_deg);
+        lean_view_set_peaks(imu.peak_left, imu.peak_right);
+        lean_view_set_status(imu.detected ? imu.message : "IMU NOT FOUND (MPU-6050 @0x68)");
     }
 
     char text[24];
@@ -916,8 +748,9 @@ static void can_ui_update(lv_timer_t *timer)
 
     /* GEAR: 0x129 D0 upper nibble only. Valid values: 0 = N, 1..6.
        Any other value is shown as "-". */
+    const bool neutral = gear_valid && data.gear_129 == 0;
     if (gear_valid && data.gear_129 <= 6) {
-        if (data.gear_129 == 0) {
+        if (neutral) {
             set_label_text(gear_value, "N");
         } else {
             snprintf(text, sizeof(text), "%u", (unsigned int)data.gear_129);
@@ -925,6 +758,14 @@ static void can_ui_update(lv_timer_t *timer)
         }
     } else {
         set_label_text(gear_value, "-");
+    }
+    /* Neutral in green, like the stock N lamp. */
+    static int gear_neutral_shown = -1;
+    if ((int)neutral != gear_neutral_shown) {
+        gear_neutral_shown = (int)neutral;
+        lv_obj_set_style_text_color(gear_value,
+                                    lv_color_hex(neutral ? C_GREEN : C_ORANGE),
+                                    LV_PART_MAIN);
     }
 
     /* COOLANT: 0x540 (D0 == 0x02) D6-D7 in 0.1 degC, shown rounded. */
@@ -1166,23 +1007,14 @@ void app_main(void)
 
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         create_dashboard();
-        create_unknown_screen();
-        lean_screen = lean_view_create(lean_gesture_event);
+        history_screen = history_view_create(dash_screen);
+        lean_screen = lean_view_create(lean_gesture_event, lean_cal_event);
         lv_timer_create(can_ui_update, 100, NULL);
         lv_timer_create(clock_ui_update, 1000, NULL);
-        lv_timer_create(unknown_ui_update, 200, NULL);
         esp_lv_adapter_unlock();
     }
 
     ESP_LOGI(TAG, "Svartpilen dashboard UI started with live CAN data bindings");
-
-    /* Unknown-byte tracker: registers the CAN frame observer, so it
-       starts before CAN to see every frame. */
-    esp_err_t unknown_result = can_unknown_start();
-    if (unknown_result != ESP_OK) {
-        ESP_LOGE(TAG, "Unknown-byte tracker unavailable: %s",
-                 esp_err_to_name(unknown_result));
-    }
 
     /* CAN starts in Listen Only mode. No frames are transmitted. */
     esp_err_t can_result = can_bus_start(can_status_changed);
@@ -1199,15 +1031,29 @@ void app_main(void)
     }
 
     /* DI0 push button -> next (short) / previous (long) track over BLE HID. */
+    di_button_set_short_hook(di0_short_press);
     esp_err_t button_result = di_button_start();
     if (button_result != ESP_OK) {
         ESP_LOGE(TAG, "DI0 button unavailable: %s", esp_err_to_name(button_result));
+    }
+
+    /* Past days' distance / riding time (own NVS partition); before the
+       trip odometer, which records each day as it closes. */
+    esp_err_t history_result = ride_history_start();
+    if (history_result != ESP_OK) {
+        ESP_LOGE(TAG, "Ride history unavailable: %s", esp_err_to_name(history_result));
     }
 
     /* Today's distance: restored from NVS, integrated from CAN wheel speed. */
     esp_err_t trip_result = trip_odometer_start();
     if (trip_result != ESP_OK) {
         ESP_LOGE(TAG, "Trip odometer unavailable: %s", esp_err_to_name(trip_result));
+    }
+
+    /* Lean angle: MPU-6050 on the external I2C connector (NVS ready). */
+    esp_err_t imu_result = imu_lean_start();
+    if (imu_result != ESP_OK) {
+        ESP_LOGW(TAG, "IMU lean angle unavailable: %s", esp_err_to_name(imu_result));
     }
 
     /* Virtual fuel gauge: consumption model over CAN RPM/throttle,

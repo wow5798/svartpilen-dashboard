@@ -24,6 +24,7 @@ esp_err_t trip_odometer_start(void);
 typedef struct {
     bool calibrated;   /* false: speed scale unknown, distance not integrated */
     bool date_known;   /* false: before the first clock sync since boot */
+    uint32_t date;     /* yyyymmdd of today's values, 0 while !date_known */
     double km;         /* today's distance (provisional while !date_known) */
     uint32_t ride_s;   /* today's engine-running time, seconds (same rule) */
 } trip_odometer_view_t;

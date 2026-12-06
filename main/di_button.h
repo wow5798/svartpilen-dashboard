@@ -13,3 +13,11 @@
  * bus and the CH422G are set up.
  */
 esp_err_t di_button_start(void);
+
+#include <stdbool.h>
+
+/* Optional hook for a short press, called from the button task. Return
+   true to consume the press (no "next track" is sent). Must not touch
+   LVGL. */
+typedef bool (*di_button_short_hook_t)(void);
+void di_button_set_short_hook(di_button_short_hook_t hook);

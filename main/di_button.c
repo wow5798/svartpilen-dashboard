@@ -9,6 +9,8 @@
 #include "freertos/task.h"
 #include "waveshare_rgb_lcd_port.h"
 
+static volatile di_button_short_hook_t s_short_hook;
+
 static const char *TAG = "di_button";
 
 /*
@@ -104,7 +106,10 @@ static void di_button_task(void *argument)
                 pressed_at = xTaskGetTickCount();
                 long_sent = false;
             } else if (!long_sent) {
-                ble_hid_press_media_key(BLE_HID_KEY_NEXT_TRACK);
+                const di_button_short_hook_t hook = s_short_hook;
+                if (hook == NULL || !hook()) {
+                    ble_hid_press_media_key(BLE_HID_KEY_NEXT_TRACK);
+                }
             }
         }
         if (stable_pressed && !long_sent &&
@@ -114,6 +119,11 @@ static void di_button_task(void *argument)
             ble_hid_press_media_key(BLE_HID_KEY_PREV_TRACK);
         }
     }
+}
+
+void di_button_set_short_hook(di_button_short_hook_t hook)
+{
+    s_short_hook = hook;
 }
 
 esp_err_t di_button_start(void)

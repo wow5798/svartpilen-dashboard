@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "can_decoder.h"
+#include "can_diag.h"
 #include "driver/gpio.h"
 #include "driver/twai.h"
 #include "esp_log.h"
@@ -208,6 +209,11 @@ static void can_rx_task(void *argument)
             if (!message.rtr && s_frame_observer != NULL) {
                 s_frame_observer(&message);
             }
+#if CONFIG_SVARTPILEN_CAN_DIAG_LOG
+            if (!message.rtr) {
+                can_diag_record(&message);
+            }
+#endif
             if (!message.rtr && update_snapshot(&message)) {
                 rx_decoded++;
             }
@@ -293,6 +299,10 @@ esp_err_t can_bus_start(can_bus_status_callback_t status_callback)
         notify_status(CAN_BUS_ERROR);
         return result;
     }
+
+#if CONFIG_SVARTPILEN_CAN_DIAG_LOG
+    can_diag_start();
+#endif
 
     result = twai_start();
     if (result != ESP_OK) {

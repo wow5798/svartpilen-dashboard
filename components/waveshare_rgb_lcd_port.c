@@ -69,6 +69,11 @@ esp_err_t waveshare_ch422g_write(uint8_t cmd_addr, uint8_t value, int timeout_ms
     return i2c_master_transmit(dev, &value, 1, timeout_ms);
 }
 
+i2c_master_bus_handle_t waveshare_i2c_bus(void)
+{
+    return s_i2c_bus;
+}
+
 esp_err_t waveshare_ch422g_read_input(uint8_t *value, int timeout_ms)
 {
     if (s_ch422g_input == NULL || value == NULL) {

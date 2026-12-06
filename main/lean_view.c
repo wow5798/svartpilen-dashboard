@@ -3,6 +3,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "esp_heap_caps.h"
 
@@ -19,6 +20,7 @@
 LV_FONT_DECLARE(lv_font_dinish_semibold_16);
 LV_FONT_DECLARE(lv_font_dinish_semibold_20);
 LV_FONT_DECLARE(lv_font_dinish_semibold_40);
+LV_FONT_DECLARE(lv_font_dinish_bold_88);
 
 #define C_BG       0x080E15
 #define C_TEXT     0xF4F6F8
@@ -56,6 +58,16 @@ typedef struct {
 /* ~30 KB of point buffers: allocated in PSRAM to spare internal RAM. */
 static shape_t *s_shapes;
 static int s_shape_count;
+
+/* Peak markers: a grey pointer on the scale at the left / right peak
+   (two short lines; a second copy of the outline made redraws slow). */
+#define C_PEAK     0x7A8794
+#define PEAK_MIN_DEG 3.0f
+static lv_obj_t *s_peak_line[2];             /* [0] left, [1] right */
+static lv_point_precise_t s_peak_pts[2][2];
+static float s_peak_deg[2] = {0.0f, 0.0f};
+static lv_obj_t *s_peak_label[2];           /* big number */
+static lv_obj_t *s_peak_caption[2];         /* "MAX L" / "MAX R" */
 
 static lv_obj_t *s_value;
 static lv_obj_t *s_side;
@@ -245,6 +257,56 @@ static void apply_angle(float deg)
     lv_line_set_points(s_pointer, s_pointer_pts, 2);
 }
 
+static lv_obj_t *make_line(lv_obj_t *parent, uint32_t color, int width);
+
+static void create_peak_markers(lv_obj_t *screen)
+{
+    for (int side = 0; side < 2; side++) {
+        s_peak_line[side] = make_line(screen, C_PEAK, 5);
+        lv_obj_set_hidden(s_peak_line[side], true);
+    }
+}
+
+static void apply_peak(int side, float magnitude)
+{
+    const bool show = magnitude >= PEAK_MIN_DEG;
+    if (show) {
+        const float r = (side == 0 ? -magnitude : magnitude) * (float)M_PI / 180.0f;
+        s_peak_pts[side][0].x = (lv_value_precise_t)(PIVOT_X + sinf(r) * (SCALE_R_IN - 14));
+        s_peak_pts[side][0].y = (lv_value_precise_t)(PIVOT_Y - cosf(r) * (SCALE_R_IN - 14));
+        s_peak_pts[side][1].x = (lv_value_precise_t)(PIVOT_X + sinf(r) * SCALE_R_MAJOR);
+        s_peak_pts[side][1].y = (lv_value_precise_t)(PIVOT_Y - cosf(r) * SCALE_R_MAJOR);
+        lv_line_set_points(s_peak_line[side], s_peak_pts[side], 2);
+    }
+    lv_obj_set_hidden(s_peak_line[side], !show);
+}
+
+void lean_view_set_peaks(float left_deg, float right_deg)
+{
+    const float peaks[2] = {left_deg, right_deg};
+    for (int side = 0; side < 2; side++) {
+        float magnitude = peaks[side] > SCALE_MAX_DEG ? SCALE_MAX_DEG : peaks[side];
+        if (magnitude < PEAK_MIN_DEG) {
+            magnitude = 0.0f;
+        }
+        if (fabsf(magnitude - s_peak_deg[side]) < 0.5f &&
+            !(magnitude == 0.0f && s_peak_deg[side] != 0.0f)) {
+            continue;
+        }
+        s_peak_deg[side] = magnitude;
+        apply_peak(side, magnitude);
+        if (s_peak_label[side] != NULL) {
+            char text[16] = "";
+            if (magnitude > 0.0f) {
+                snprintf(text, sizeof(text), "%d°", (int)lroundf(magnitude));
+            }
+            lv_label_set_text(s_peak_label[side], text);
+            lv_label_set_text(s_peak_caption[side],
+                              magnitude > 0.0f ? (side == 0 ? "MAX L" : "MAX R") : "");
+        }
+    }
+}
+
 static lv_obj_t *make_line(lv_obj_t *parent, uint32_t color, int width)
 {
     lv_obj_t *line = lv_line_create(parent);
@@ -300,7 +362,32 @@ static void create_scale(lv_obj_t *screen)
     }
 }
 
-lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb)
+static void make_button(lv_obj_t *parent, int x, int y, int w, int h,
+                        const char *text, lv_event_cb_t cb, intptr_t step)
+{
+    lv_obj_t *button = lv_obj_create(parent);
+    lv_obj_remove_style_all(button);
+    lv_obj_set_pos(button, x, y);
+    lv_obj_set_size(button, w, h);
+    lv_obj_set_style_bg_color(button, lv_color_hex(0x15212D), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(button, lv_color_hex(C_ORANGE), LV_STATE_PRESSED);
+    lv_obj_set_style_bg_opa(button, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(button, 10, LV_PART_MAIN);
+    lv_obj_set_style_border_color(button, lv_color_hex(C_LINE), LV_PART_MAIN);
+    lv_obj_set_style_border_width(button, 2, LV_PART_MAIN);
+    lv_obj_add_flag(button, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(button, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    if (cb != NULL) {
+        lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, (void *)step);
+    }
+    lv_obj_t *label = make_text(button, text, 0, (h - 20) / 2, w, 20,
+                                &lv_font_dinish_semibold_16, C_TEXT,
+                                LV_TEXT_ALIGN_CENTER);
+    (void)label;
+}
+
+lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
 {
     lv_obj_t *screen = lv_obj_create(NULL);
     lv_obj_remove_style_all(screen);
@@ -308,10 +395,20 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb)
     lv_obj_set_style_bg_color(screen, lv_color_hex(C_BG), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(screen, LV_OPA_COVER, LV_PART_MAIN);
 
-    make_text(screen, "LEAN ANGLE", 16, 8, 300, 26,
-              &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
-
     create_scale(screen);
+
+    create_peak_markers(screen);
+
+    /* Peak lean numbers either side of the bike, level with the
+       silencer; created before the outline so the bike draws over them. */
+    s_peak_caption[0] = make_text(screen, "", 30, 316, 210, 24,
+                                  &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+    s_peak_label[0] = make_text(screen, "", 30, 340, 210, 81,
+                                &lv_font_dinish_bold_88, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+    s_peak_caption[1] = make_text(screen, "", 560, 316, 210, 24,
+                                  &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    s_peak_label[1] = make_text(screen, "", 560, 340, 210, 81,
+                                &lv_font_dinish_bold_88, C_MUTED, LV_TEXT_ALIGN_LEFT);
 
     build_outline();
     for (int i = 0; i < s_shape_count; i++) {
@@ -319,13 +416,16 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb)
     }
     s_pointer = make_line(screen, C_ORANGE, 5);
 
-    /* Angle readout, left of the bike. */
-    s_value = make_text(screen, "--°", 16, 150, 200, 48,
+    /* Angle readout top left (in place of a title), side next to it. */
+    s_value = make_text(screen, "--°", 16, 4, 110, 48,
                         &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_LEFT);
-    s_side = make_text(screen, "", 16, 200, 200, 24,
+    lv_obj_set_width(s_value, LV_SIZE_CONTENT);
+    s_side = make_text(screen, "", 100, 20, 80, 24,
                        &lv_font_dinish_semibold_20, C_ORANGE, LV_TEXT_ALIGN_LEFT);
-    s_status = make_text(screen, "", 16, 100, 260, 20,
+
+    s_status = make_text(screen, "", 16, 60, 330, 44,
                          &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    lv_label_set_long_mode(s_status, LV_LABEL_LONG_WRAP);
 
     /* Gesture catcher below the header. */
     lv_obj_t *catcher = lv_obj_create(screen);
@@ -338,6 +438,12 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb)
     if (gesture_cb != NULL) {
         lv_obj_add_event_cb(catcher, gesture_cb, LV_EVENT_GESTURE, NULL);
     }
+
+    /* IMU calibration buttons (above the catcher), top right. The user
+       data is the step: 1 = upright, 2 = leaned right. */
+    make_button(screen, 560, 8, 112, 40, "UPRIGHT", cal_cb, 1);
+    make_button(screen, 680, 8, 112, 40, "LEAN R", cal_cb, 2);
+    make_button(screen, 440, 8, 112, 40, "MAX RESET", cal_cb, 3);
 
     lean_view_set(false, 0.0f);
     return screen;
@@ -373,59 +479,18 @@ void lean_view_set(bool valid, float deg)
         snprintf(text, sizeof(text), "%d°", whole);
         lv_label_set_text(s_value, text);
         lv_label_set_text(s_side, whole == 0 ? "" : deg > 0 ? "RIGHT" : "LEFT");
-        lv_label_set_text(s_status, "");
     } else {
         lv_label_set_text(s_value, "--°");
         lv_label_set_text(s_side, "");
-        lv_label_set_text(s_status, "NO LEAN DATA YET");
     }
+    /* Side word right after the number, on its baseline. */
+    lv_obj_update_layout(s_value);
+    lv_obj_set_x(s_side, lv_obj_get_x(s_value) + lv_obj_get_width(s_value) + 6);
 }
 
-/* Raw mode: tilts the drawing by lean_raw at a provisional
-   LEAN_RAW_DEG_PER_COUNT and shows the raw numbers instead of degrees.
-   Meaning, sign and scale of the 0x12B fields are unconfirmed. */
-#define LEAN_RAW_DEG_PER_COUNT 0.1f
-
-void lean_view_set_raw(bool valid, int lean_raw, int tilt_raw)
+void lean_view_set_status(const char *text)
 {
-    static int shown_lean = INT32_MIN;
-    static int shown_tilt = INT32_MIN;
-    static int shown_valid = -1;
-    if (s_value == NULL) {
-        return;
-    }
-    if ((int)valid == shown_valid && lean_raw == shown_lean &&
-        tilt_raw == shown_tilt) {
-        return;
-    }
-    shown_valid = valid;
-    shown_lean = lean_raw;
-    shown_tilt = tilt_raw;
-
-    float deg = valid ? (float)lean_raw * LEAN_RAW_DEG_PER_COUNT : 0.0f;
-    if (deg > SCALE_MAX_DEG) {
-        deg = SCALE_MAX_DEG;
-    } else if (deg < -SCALE_MAX_DEG) {
-        deg = -SCALE_MAX_DEG;
-    }
-    if (isnan(s_shown_deg) || fabsf(deg - s_shown_deg) >= 0.5f ||
-        (int)valid != s_shown_valid) {
-        s_shown_deg = deg;
-        s_shown_valid = valid;
-        apply_angle(deg);
-        lv_obj_set_hidden(s_pointer, !valid);
-    }
-
-    if (valid) {
-        char text[40];
-        snprintf(text, sizeof(text), "%d", lean_raw);
-        lv_label_set_text(s_value, text);
-        lv_label_set_text(s_side, "LEAN RAW");
-        snprintf(text, sizeof(text), "TILT RAW %d  (x0.1 DEG?)", tilt_raw);
+    if (s_status != NULL && strcmp(lv_label_get_text(s_status), text) != 0) {
         lv_label_set_text(s_status, text);
-    } else {
-        lv_label_set_text(s_value, "--");
-        lv_label_set_text(s_side, "LEAN RAW");
-        lv_label_set_text(s_status, "NO 0x12B FRAMES");
     }
 }

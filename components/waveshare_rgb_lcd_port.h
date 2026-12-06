@@ -92,4 +92,8 @@ esp_err_t waveshare_rgb_lcd_backlight_on(void);
 esp_err_t waveshare_ch422g_write(uint8_t cmd_addr, uint8_t value, int timeout_ms);
 esp_err_t waveshare_ch422g_read_input(uint8_t *value, int timeout_ms);
 
+/* Shared board I2C bus (GPIO8/9, also the external I2C connector), or NULL
+   before waveshare_esp32_s3_rgb_lcd_init(). Add external devices to it. */
+i2c_master_bus_handle_t waveshare_i2c_bus(void);
+
 #endif

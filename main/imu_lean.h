@@ -1,0 +1,46 @@
+#pragma once
+
+#include <stdbool.h>
+
+#include "esp_err.h"
+
+/*
+ * Lean angle from an MPU-6050 on the board I2C bus (external connector,
+ * address 0x68 or 0x69).
+ *
+ * The sensor can be mounted in any orientation: a two-step calibration on
+ * the lean screen teaches it the bike's axes (stored in NVS).
+ *   1. Bike upright and still  -> imu_lean_calibrate(IMU_CAL_UPRIGHT)
+ *   2. Bike leaned to the RIGHT -> imu_lean_calibrate(IMU_CAL_LEAN_RIGHT)
+ *
+ * Lean = integrated roll rate (gyro), pulled slowly towards a reference:
+ * the gravity tilt when stopped, or atan(speed * yaw rate / g) when moving
+ * (speed from the CAN wheel speed). Positive = leaning right.
+ */
+
+typedef enum {
+    IMU_CAL_UPRIGHT = 1,
+    IMU_CAL_LEAN_RIGHT = 2,
+} imu_cal_step_t;
+
+typedef struct {
+    bool detected;     /* sensor answered on I2C */
+    bool calibrated;   /* axes known (both steps done) */
+    bool valid;        /* lean value usable */
+    float lean_deg;    /* positive = right */
+    float peak_left;   /* largest left lean since boot / reset, deg (>= 0) */
+    float peak_right;  /* largest right lean, deg (>= 0) */
+    const char *message; /* status / calibration hint for the screen */
+} imu_lean_view_t;
+
+/* Probes the sensor and starts the 100 Hz task. Call after the board I2C
+   bus is up. Returns ESP_ERR_NOT_FOUND when no MPU-6050 answers. */
+esp_err_t imu_lean_start(void);
+
+void imu_lean_get(imu_lean_view_t *view);
+
+/* Requests a calibration step; it averages about 1 s of samples. */
+void imu_lean_calibrate(imu_cal_step_t step);
+
+/* Clears the left/right peak lean. */
+void imu_lean_reset_peaks(void);

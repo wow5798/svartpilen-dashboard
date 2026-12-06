@@ -5,6 +5,7 @@
 #include <time.h>
 
 #include "ble_time.h"
+#include "ride_history.h"
 #include "can_bus.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -16,13 +17,14 @@
 static const char *TAG = "trip";
 
 /*
- * Wheel speed scale: km/h per raw unit of 0x12B wheel speed.
- * 2026-12-06, rear wheel on a stand: stock speedometer ~20 km/h while the
- * rear raw (D2-D3) averaged 256.7 -> 20 / 256.7. Matches the stock meter
- * (which may read a little high). The front wheel (D0-D1) is assumed to
- * use the same unit; confirm with a riding log. 0 disables speed/distance.
+ * Wheel speed scale: km/h per raw unit of 0x12B wheel speed (front D0-D1,
+ * rear D2-D3, same unit assumed). Fitted 2026-12-06 on a ride: 15 readings
+ * of the stock speedometer (30-90 km/h) against this dashboard at the old
+ * provisional 20/256.7 gave a constant ratio of 0.734, so the scale is
+ * 0.0572 km/h per count (about 1/17.49). Matches the stock meter, which may
+ * read a little high. 0 disables speed/distance.
  */
-#define TRIP_KMH_PER_WHEEL_RAW (20.0 / 256.7)
+#define TRIP_KMH_PER_WHEEL_RAW (1.0 / 17.49)
 
 #define TRIP_TASK_PERIOD_MS   100
 #define TRIP_TASK_STACK_SIZE  4096
@@ -72,6 +74,7 @@ static void publish_view(void)
     const trip_odometer_view_t view = {
         .calibrated = TRIP_KMH_PER_WHEEL_RAW > 0.0,
         .date_known = s_date_known,
+        .date = s_date_known ? s_date : 0,
         .km = (s_day_m + s_unsynced_m) / 1000.0,
         .ride_s = (uint32_t)(s_day_ride_s + s_unsynced_ride_s),
     };
@@ -218,6 +221,8 @@ static bool update_date(void)
             s_day_ride_s += s_unsynced_ride_s;
         } else {
             ESP_LOGI(TAG, "New day %" PRIu32 " (saved day %" PRIu32 ")", today, s_date);
+            /* The saved day is over: keep it in the history. */
+            ride_history_record(s_date, (uint32_t)s_day_m, (uint32_t)s_day_ride_s);
             s_day_m = s_unsynced_m;
             s_day_ride_s = s_unsynced_ride_s;
         }
@@ -231,6 +236,7 @@ static bool update_date(void)
     if (today != s_date) {
         ESP_LOGI(TAG, "Midnight: day %" PRIu32 " ended at %.0f m, %.0f s",
                  s_date, s_day_m, s_day_ride_s);
+        ride_history_record(s_date, (uint32_t)s_day_m, (uint32_t)s_day_ride_s);
         s_date = today;
         s_day_m = 0.0;
         s_day_ride_s = 0.0;
