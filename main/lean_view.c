@@ -68,6 +68,7 @@ static lv_point_precise_t s_peak_pts[2][2];
 static float s_peak_deg[2] = {0.0f, 0.0f};
 static lv_obj_t *s_peak_label[2];           /* big number */
 static lv_obj_t *s_peak_caption[2];         /* "MAX L" / "MAX R" */
+static lv_obj_t *s_peak_context[2];         /* speed and RPM at the peak */
 
 static lv_obj_t *s_value;
 static lv_obj_t *s_side;
@@ -281,6 +282,35 @@ static void apply_peak(int side, float magnitude)
     lv_obj_set_hidden(s_peak_line[side], !show);
 }
 
+void lean_view_set_peak_context(float left_kmh, uint16_t left_rpm, float right_kmh,
+                                uint16_t right_rpm)
+{
+    const float kmh[2] = {left_kmh, right_kmh};
+    const uint16_t rpm[2] = {left_rpm, right_rpm};
+    for (int side = 0; side < 2; side++) {
+        if (s_peak_context[side] == NULL) {
+            continue;
+        }
+        char text[40] = "";
+        if (s_peak_deg[side] > 0.0f) {   /* only with a shown peak */
+            char speed[16];
+            if (kmh[side] >= 0.0f) {
+                snprintf(speed, sizeof(speed), "%d km/h", (int)lroundf(kmh[side]));
+            } else {
+                snprintf(speed, sizeof(speed), "-- km/h");
+            }
+            if (rpm[side] > 0) {
+                snprintf(text, sizeof(text), "%s\n%u rpm", speed, (unsigned int)rpm[side]);
+            } else {
+                snprintf(text, sizeof(text), "%s\n-- rpm", speed);
+            }
+        }
+        if (strcmp(lv_label_get_text(s_peak_context[side]), text) != 0) {
+            lv_label_set_text(s_peak_context[side], text);
+        }
+    }
+}
+
 void lean_view_set_peaks(float left_deg, float right_deg)
 {
     const float peaks[2] = {left_deg, right_deg};
@@ -401,13 +431,18 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
 
     /* Peak lean numbers either side of the bike, level with the
        silencer; created before the outline so the bike draws over them. */
-    s_peak_caption[0] = make_text(screen, "", 30, 316, 210, 24,
+    /* Speed and RPM at the peak, two lines above the caption. */
+    s_peak_context[0] = make_text(screen, "", 30, 281, 210, 48,
                                   &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_RIGHT);
-    s_peak_label[0] = make_text(screen, "", 30, 340, 210, 81,
-                                &lv_font_dinish_bold_88, C_MUTED, LV_TEXT_ALIGN_RIGHT);
-    s_peak_caption[1] = make_text(screen, "", 560, 316, 210, 24,
+    s_peak_context[1] = make_text(screen, "", 560, 281, 210, 48,
                                   &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    s_peak_label[1] = make_text(screen, "", 560, 340, 210, 81,
+    s_peak_caption[0] = make_text(screen, "", 30, 331, 210, 24,
+                                  &lv_font_dinish_semibold_20, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
+    s_peak_label[0] = make_text(screen, "", 30, 355, 210, 81,
+                                &lv_font_dinish_bold_88, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+    s_peak_caption[1] = make_text(screen, "", 560, 331, 210, 24,
+                                  &lv_font_dinish_semibold_20, C_ORANGE, LV_TEXT_ALIGN_LEFT);
+    s_peak_label[1] = make_text(screen, "", 560, 355, 210, 81,
                                 &lv_font_dinish_bold_88, C_MUTED, LV_TEXT_ALIGN_LEFT);
 
     build_outline();

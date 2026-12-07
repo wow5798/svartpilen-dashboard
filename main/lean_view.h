@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 #include <stdbool.h>
 
 #include "lvgl.h"
@@ -23,6 +25,11 @@ void lean_view_set(bool valid, float deg);
 /* Peak lean: grey pointer on the scale and "MAX L/R" labels; magnitudes
    in degrees, below 3 hides that side. */
 void lean_view_set_peaks(float left_deg, float right_deg);
+
+/* Speed (km/h, < 0 = unknown) and RPM (0 = none) when each peak was set,
+   shown above the peak numbers. */
+void lean_view_set_peak_context(float left_kmh, uint16_t left_rpm, float right_kmh,
+                                uint16_t right_rpm);
 
 /* Status / calibration hint line under the title. */
 void lean_view_set_status(const char *text);

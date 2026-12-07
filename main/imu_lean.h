@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #include "esp_err.h"
 
@@ -30,6 +31,12 @@ typedef struct {
     float lean_deg;    /* positive = right */
     float peak_left;   /* largest left lean since boot / reset, deg (>= 0) */
     float peak_right;  /* largest right lean, deg (>= 0) */
+    /* Wheel speed (km/h, -1 = unknown) and RPM (0 = engine off or no data)
+       at the moment each peak was set. */
+    float peak_left_kmh;
+    float peak_right_kmh;
+    uint16_t peak_left_rpm;
+    uint16_t peak_right_rpm;
     const char *message; /* status / calibration hint for the screen */
 } imu_lean_view_t;
 

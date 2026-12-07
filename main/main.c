@@ -728,6 +728,8 @@ static void can_ui_update(lv_timer_t *timer)
         imu_lean_get(&imu);
         lean_view_set(imu.valid, imu.lean_deg);
         lean_view_set_peaks(imu.peak_left, imu.peak_right);
+        lean_view_set_peak_context(imu.peak_left_kmh, imu.peak_left_rpm,
+                                   imu.peak_right_kmh, imu.peak_right_rpm);
         lean_view_set_status(imu.detected ? imu.message : "IMU NOT FOUND (MPU-6050 @0x68)");
     }
 

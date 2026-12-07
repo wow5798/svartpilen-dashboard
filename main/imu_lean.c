@@ -8,6 +8,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "nvs.h"
+#include "can_bus.h"
 #include "trip_odometer.h"
 #include "waveshare_rgb_lcd_port.h"
 
@@ -60,6 +61,23 @@ static volatile int s_cal_request;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static imu_lean_view_t s_view = {.message = "IMU NOT FOUND"};
 
+/* Speed / RPM of the current sample, stored with a new peak. Written and
+   read by the IMU task only. */
+static float s_sample_kmh = -1.0f;
+static uint16_t s_sample_rpm;
+
+#define RPM_FRESH_MS 500U   /* non-zero 0x120 RPM this recent: engine running */
+
+static uint16_t current_rpm(void)
+{
+    can_bus_snapshot_t data;
+    if (!can_bus_get_snapshot(&data) || !data.seen_rpm_nonzero ||
+        (uint32_t)(esp_log_timestamp() - data.last_rpm_nonzero_ms) > RPM_FRESH_MS) {
+        return 0;
+    }
+    return data.rpm_120;
+}
+
 static void set_view(bool valid, float deg, const char *message)
 {
     portENTER_CRITICAL(&s_lock);
@@ -68,8 +86,12 @@ static void set_view(bool valid, float deg, const char *message)
     if (valid) {
         if (deg > s_view.peak_right) {
             s_view.peak_right = deg;
+            s_view.peak_right_kmh = s_sample_kmh;
+            s_view.peak_right_rpm = s_sample_rpm;
         } else if (-deg > s_view.peak_left) {
             s_view.peak_left = -deg;
+            s_view.peak_left_kmh = s_sample_kmh;
+            s_view.peak_left_rpm = s_sample_rpm;
         }
     }
     s_view.calibrated = s_calibrated;
@@ -96,6 +118,8 @@ void imu_lean_reset_peaks(void)
     portENTER_CRITICAL(&s_lock);
     s_view.peak_left = 0.0f;
     s_view.peak_right = 0.0f;
+    s_view.peak_left_kmh = s_view.peak_right_kmh = -1.0f;
+    s_view.peak_left_rpm = s_view.peak_right_rpm = 0;
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -356,6 +380,8 @@ static void imu_task(void *argument)
             }
         }
 
+        s_sample_kmh = have_speed ? (float)speed_kmh : -1.0f;
+        s_sample_rpm = current_rpm();
         set_view(true, lean, "");
 
         const TickType_t now = xTaskGetTickCount();
