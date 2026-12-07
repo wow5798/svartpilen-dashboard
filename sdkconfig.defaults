@@ -150,4 +150,11 @@ CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 # Host task runs the CTS/AMS/HID callbacks (string parsing, logging).
 CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=6144
 # end of Bluetooth
+
+#
+# Wi-Fi is never used (the app never calls esp_wifi_init, so the radio
+# only runs BLE). Without Wi-Fi there is nothing to coexist with: drop the
+# Wi-Fi/BT software coexistence library.
+#
+# CONFIG_ESP_COEX_SW_COEXIST_ENABLE is not set
 # end of Component config
