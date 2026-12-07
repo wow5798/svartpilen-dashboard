@@ -67,6 +67,7 @@ static float s_sample_kmh = -1.0f;
 static uint16_t s_sample_rpm;
 
 #define RPM_FRESH_MS 500U   /* non-zero 0x120 RPM this recent: engine running */
+#define PEAK_MIN_KMH 10.0f  /* peaks only while riding (as the ride history) */
 
 static uint16_t current_rpm(void)
 {
@@ -83,7 +84,7 @@ static void set_view(bool valid, float deg, const char *message)
     portENTER_CRITICAL(&s_lock);
     s_view.valid = valid;
     s_view.lean_deg = deg;
-    if (valid) {
+    if (valid && s_sample_kmh >= PEAK_MIN_KMH) {
         if (deg > s_view.peak_right) {
             s_view.peak_right = deg;
             s_view.peak_right_kmh = s_sample_kmh;

@@ -29,7 +29,7 @@ typedef struct {
     bool calibrated;   /* axes known (both steps done) */
     bool valid;        /* lean value usable */
     float lean_deg;    /* positive = right */
-    float peak_left;   /* largest left lean since boot / reset, deg (>= 0) */
+    float peak_left;   /* largest left lean at >= 10 km/h since boot / reset, deg */
     float peak_right;  /* largest right lean, deg (>= 0) */
     /* Wheel speed (km/h, -1 = unknown) and RPM (0 = engine off or no data)
        at the moment each peak was set. */
