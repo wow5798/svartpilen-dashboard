@@ -65,36 +65,93 @@ static imu_lean_view_t s_view = {.message = "IMU NOT FOUND"};
    read by the IMU task only. */
 static float s_sample_kmh = -1.0f;
 static uint16_t s_sample_rpm;
+static int8_t s_sample_gear = -1;
 
 #define RPM_FRESH_MS 500U   /* non-zero 0x120 RPM this recent: engine running */
+#define GEAR_FRESH_MS 300U  /* 0x129 this recent (as the GEAR display) */
 #define PEAK_MIN_KMH 10.0f  /* peaks only while riding (as the ride history) */
 
-static uint16_t current_rpm(void)
+/* A peak counts only once the angle has been held for 0.2 s (20 samples
+   at 100 Hz): the held angle is the smallest lean to that side over the
+   last 0.2 s, so a one-off spike from a bump is not a record. */
+#define PEAK_HOLD_SAMPLES 20
+static float s_hold_buf[PEAK_HOLD_SAMPLES];  /* IMU task only */
+static int s_hold_pos;
+static int s_hold_run;   /* consecutive valid samples at >= PEAK_MIN_KMH */
+/* Largest held angles since the last imu_lean_take_held_peaks() (ride
+   history), under s_lock. */
+static float s_taken_left;
+static float s_taken_right;
+
+/* Held angles after adding deg; 0 until 0.2 s of riding samples. */
+static void hold_update(bool riding, float deg, float *left, float *right)
 {
-    can_bus_snapshot_t data;
-    if (!can_bus_get_snapshot(&data) || !data.seen_rpm_nonzero ||
-        (uint32_t)(esp_log_timestamp() - data.last_rpm_nonzero_ms) > RPM_FRESH_MS) {
-        return 0;
+    *left = 0.0f;
+    *right = 0.0f;
+    if (!riding) {
+        s_hold_run = 0;
+        return;
     }
-    return data.rpm_120;
+    s_hold_buf[s_hold_pos] = deg;
+    s_hold_pos = (s_hold_pos + 1) % PEAK_HOLD_SAMPLES;
+    if (s_hold_run < PEAK_HOLD_SAMPLES) {
+        s_hold_run++;
+    }
+    if (s_hold_run < PEAK_HOLD_SAMPLES) {
+        return;
+    }
+    float lo = s_hold_buf[0];
+    float hi = s_hold_buf[0];
+    for (int i = 1; i < PEAK_HOLD_SAMPLES; i++) {
+        lo = fminf(lo, s_hold_buf[i]);
+        hi = fmaxf(hi, s_hold_buf[i]);
+    }
+    *right = lo > 0.0f ? lo : 0.0f;   /* right the whole time, at least lo */
+    *left = hi < 0.0f ? -hi : 0.0f;
+}
+
+/* RPM (0 = engine off / no data) and gear (0 = N, 1..6, -1 = unknown)
+   of the current CAN snapshot. */
+static void current_rpm_gear(uint16_t *rpm, int8_t *gear)
+{
+    *rpm = 0;
+    *gear = -1;
+    can_bus_snapshot_t data;
+    if (!can_bus_get_snapshot(&data)) {
+        return;
+    }
+    const uint32_t now = esp_log_timestamp();
+    if (data.seen_rpm_nonzero && (uint32_t)(now - data.last_rpm_nonzero_ms) <= RPM_FRESH_MS) {
+        *rpm = data.rpm_120;
+    }
+    if (data.seen_129 && (uint32_t)(now - data.last_rx_129_ms) <= GEAR_FRESH_MS &&
+        data.gear_129 <= 6) {
+        *gear = (int8_t)data.gear_129;
+    }
 }
 
 static void set_view(bool valid, float deg, const char *message)
 {
+    float held_left;
+    float held_right;
+    hold_update(valid && s_sample_kmh >= PEAK_MIN_KMH, deg, &held_left, &held_right);
     portENTER_CRITICAL(&s_lock);
     s_view.valid = valid;
     s_view.lean_deg = deg;
-    if (valid && s_sample_kmh >= PEAK_MIN_KMH) {
-        if (deg > s_view.peak_right) {
-            s_view.peak_right = deg;
-            s_view.peak_right_kmh = s_sample_kmh;
-            s_view.peak_right_rpm = s_sample_rpm;
-        } else if (-deg > s_view.peak_left) {
-            s_view.peak_left = -deg;
-            s_view.peak_left_kmh = s_sample_kmh;
-            s_view.peak_left_rpm = s_sample_rpm;
-        }
+    if (held_right > s_view.peak_right) {
+        s_view.peak_right = held_right;
+        s_view.peak_right_kmh = s_sample_kmh;
+        s_view.peak_right_rpm = s_sample_rpm;
+        s_view.peak_right_gear = s_sample_gear;
     }
+    if (held_left > s_view.peak_left) {
+        s_view.peak_left = held_left;
+        s_view.peak_left_kmh = s_sample_kmh;
+        s_view.peak_left_rpm = s_sample_rpm;
+        s_view.peak_left_gear = s_sample_gear;
+    }
+    s_taken_left = fmaxf(s_taken_left, held_left);
+    s_taken_right = fmaxf(s_taken_right, held_right);
     s_view.calibrated = s_calibrated;
     if (message != NULL) {
         s_view.message = message;
@@ -106,6 +163,16 @@ void imu_lean_get(imu_lean_view_t *view)
 {
     portENTER_CRITICAL(&s_lock);
     *view = s_view;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+void imu_lean_take_held_peaks(float *left, float *right)
+{
+    portENTER_CRITICAL(&s_lock);
+    *left = s_taken_left;
+    *right = s_taken_right;
+    s_taken_left = 0.0f;
+    s_taken_right = 0.0f;
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -121,6 +188,7 @@ void imu_lean_reset_peaks(void)
     s_view.peak_right = 0.0f;
     s_view.peak_left_kmh = s_view.peak_right_kmh = -1.0f;
     s_view.peak_left_rpm = s_view.peak_right_rpm = 0;
+    s_view.peak_left_gear = s_view.peak_right_gear = -1;
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -382,7 +450,7 @@ static void imu_task(void *argument)
         }
 
         s_sample_kmh = have_speed ? (float)speed_kmh : -1.0f;
-        s_sample_rpm = current_rpm();
+        current_rpm_gear(&s_sample_rpm, &s_sample_gear);
         set_view(true, lean, "");
 
         const TickType_t now = xTaskGetTickCount();

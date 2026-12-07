@@ -728,8 +728,9 @@ static void can_ui_update(lv_timer_t *timer)
         imu_lean_get(&imu);
         lean_view_set(imu.valid, imu.lean_deg);
         lean_view_set_peaks(imu.peak_left, imu.peak_right);
-        lean_view_set_peak_context(imu.peak_left_kmh, imu.peak_left_rpm,
-                                   imu.peak_right_kmh, imu.peak_right_rpm);
+        lean_view_set_peak_context(imu.peak_left_kmh, imu.peak_left_rpm, imu.peak_left_gear,
+                                   imu.peak_right_kmh, imu.peak_right_rpm,
+                                   imu.peak_right_gear);
         lean_view_set_status(imu.detected ? imu.message : "IMU NOT FOUND (MPU-6050 @0x68)");
     }
 
@@ -815,7 +816,8 @@ static void can_ui_update(lv_timer_t *timer)
        0x12B frames. */
     static double speed_shown = 0.0;
     double speed_kmh = 0.0;
-    if (trip_odometer_speed_kmh(&speed_kmh)) {
+    const bool speed_valid = trip_odometer_speed_kmh(&speed_kmh);
+    if (speed_valid) {
         speed_shown += (speed_kmh - speed_shown) * 0.3;
         if (speed_kmh == 0.0 && speed_shown < 0.5) {
             speed_shown = 0.0;
@@ -825,6 +827,11 @@ static void can_ui_update(lv_timer_t *timer)
     } else {
         speed_shown = 0.0;
         set_label_text(speed_value, "--");
+    }
+
+    if (atomic_load(&lean_screen_active)) {
+        lean_view_set_engine(rpm_valid, data.rpm_120, gear_valid, data.gear_129,
+                             speed_valid, (float)speed_shown);
     }
 }
 

@@ -357,6 +357,11 @@ static void record_day(void)
    out of the average). Standstill is skipped: side stand, parking tilt. */
 static void add_lean(double kmh, double dt_s)
 {
+    /* Peaks: only angles held for 0.2 s at >= 10 km/h (no spikes from
+       bumps), judged by imu_lean. Taken every call so none carry over. */
+    float held_left;
+    float held_right;
+    imu_lean_take_held_peaks(&held_left, &held_right);
     if (kmh < LEAN_MIN_KMH) {
         return;
     }
@@ -367,11 +372,8 @@ static void add_lean(double kmh, double dt_s)
     }
     extra_acc_t *acc = s_date_known ? &s_day_extra : &s_unsynced_extra;
     const float deg = imu.lean_deg;
-    if (deg > acc->peak_right) {
-        acc->peak_right = deg;
-    } else if (-deg > acc->peak_left) {
-        acc->peak_left = -deg;
-    }
+    acc->peak_left = fmaxf(acc->peak_left, held_left);
+    acc->peak_right = fmaxf(acc->peak_right, held_right);
     if (deg >= LEAN_AVG_MIN_DEG) {
         acc->r_deg_s += deg * dt_s;
         acc->r_s += dt_s;

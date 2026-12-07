@@ -27,6 +27,19 @@ LV_FONT_DECLARE(lv_font_dinish_bold_88);
 #define C_MUTED    0xAAB5C1
 #define C_LINE     0x40505F
 #define C_ORANGE   0xF58212
+#define C_GREEN    0x16C75B
+#define C_YELLOW   0xF2C313
+#define C_RED      0xF04444
+#define C_BAR_OFF  0x263441
+
+/* RPM bar top left: same scale and colours as the main screen. */
+#define RPM_BAR_MAX   10000U
+#define RPM_SEGMENTS  18
+#define RPM_BAR_X     16
+#define RPM_BAR_Y     14
+#define RPM_BAR_W     360
+#define RPM_BAR_H     14
+#define RPM_BAR_GAP   3
 
 #define PIVOT_X    400        /* contact patch on screen */
 #define PIVOT_Y    452
@@ -70,8 +83,12 @@ static lv_obj_t *s_peak_label[2];           /* big number */
 static lv_obj_t *s_peak_caption[2];         /* "MAX L" / "MAX R" */
 static lv_obj_t *s_peak_context[2];         /* speed and RPM at the peak */
 
-static lv_obj_t *s_value;
-static lv_obj_t *s_side;
+static lv_obj_t *s_rpm_segments[RPM_SEGMENTS];
+static int s_rpm_lit = -1;
+static lv_obj_t *s_gear_value;
+static int s_gear_shown = -2;   /* -1 = "-", 0 = N, 1..6 */
+static lv_obj_t *s_speed_value;
+static int s_speed_shown = -2;  /* -1 = "--" */
 static lv_obj_t *s_status;
 static lv_obj_t *s_pointer;
 static lv_point_precise_t s_pointer_pts[2];
@@ -282,16 +299,17 @@ static void apply_peak(int side, float magnitude)
     lv_obj_set_hidden(s_peak_line[side], !show);
 }
 
-void lean_view_set_peak_context(float left_kmh, uint16_t left_rpm, float right_kmh,
-                                uint16_t right_rpm)
+void lean_view_set_peak_context(float left_kmh, uint16_t left_rpm, int left_gear,
+                                float right_kmh, uint16_t right_rpm, int right_gear)
 {
     const float kmh[2] = {left_kmh, right_kmh};
     const uint16_t rpm[2] = {left_rpm, right_rpm};
+    const int gear[2] = {left_gear, right_gear};
     for (int side = 0; side < 2; side++) {
         if (s_peak_context[side] == NULL) {
             continue;
         }
-        char text[40] = "";
+        char text[64] = "";
         if (s_peak_deg[side] > 0.0f) {   /* only with a shown peak */
             char speed[16];
             if (kmh[side] >= 0.0f) {
@@ -299,11 +317,21 @@ void lean_view_set_peak_context(float left_kmh, uint16_t left_rpm, float right_k
             } else {
                 snprintf(speed, sizeof(speed), "-- km/h");
             }
+            char engine[16];
             if (rpm[side] > 0) {
-                snprintf(text, sizeof(text), "%s\n%u rpm", speed, (unsigned int)rpm[side]);
+                snprintf(engine, sizeof(engine), "%u rpm", (unsigned int)rpm[side]);
             } else {
-                snprintf(text, sizeof(text), "%s\n-- rpm", speed);
+                snprintf(engine, sizeof(engine), "-- rpm");
             }
+            char gear_text[24];
+            if (gear[side] == 0) {
+                snprintf(gear_text, sizeof(gear_text), "GEAR N");
+            } else if (gear[side] > 0) {
+                snprintf(gear_text, sizeof(gear_text), "GEAR %d", gear[side]);
+            } else {
+                snprintf(gear_text, sizeof(gear_text), "GEAR -");
+            }
+            snprintf(text, sizeof(text), "%s\n%s\n%s", speed, engine, gear_text);
         }
         if (strcmp(lv_label_get_text(s_peak_context[side]), text) != 0) {
             lv_label_set_text(s_peak_context[side], text);
@@ -411,10 +439,114 @@ static void make_button(lv_obj_t *parent, int x, int y, int w, int h,
     if (cb != NULL) {
         lv_obj_add_event_cb(button, cb, LV_EVENT_CLICKED, (void *)step);
     }
-    lv_obj_t *label = make_text(button, text, 0, (h - 20) / 2, w, 20,
+    lv_obj_t *label = make_text(button, text, 0, (h - 20) / 2 + 3, w, 20,
                                 &lv_font_dinish_semibold_16, C_TEXT,
                                 LV_TEXT_ALIGN_CENTER);
     (void)label;
+}
+
+static lv_obj_t *make_rect(lv_obj_t *parent, int x, int y, int w, int h,
+                           uint32_t color, int radius)
+{
+    lv_obj_t *box = lv_obj_create(parent);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_pos(box, x, y);
+    lv_obj_set_size(box, w, h);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_bg_color(box, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_radius(box, radius, LV_PART_MAIN);
+    return box;
+}
+
+static int rpm_x(uint32_t rpm)
+{
+    return RPM_BAR_X + (int)((rpm * RPM_BAR_W) / RPM_BAR_MAX);
+}
+
+/* RPM bar with 0 / 4,000 / 8,000 / 10,000 marks, GEAR below it. */
+static void create_rpm_bar(lv_obj_t *screen)
+{
+    for (int i = 0; i < RPM_SEGMENTS; i++) {
+        const int x0 = RPM_BAR_X + (i * (RPM_BAR_W + RPM_BAR_GAP)) / RPM_SEGMENTS;
+        const int x1 = RPM_BAR_X + ((i + 1) * (RPM_BAR_W + RPM_BAR_GAP)) / RPM_SEGMENTS -
+                       RPM_BAR_GAP;
+        s_rpm_segments[i] = make_rect(screen, x0, RPM_BAR_Y, x1 - x0, RPM_BAR_H,
+                                      C_BAR_OFF, 3);
+    }
+    const uint32_t ticks[] = {0, 4000, 8000, RPM_BAR_MAX};
+    for (int i = 0; i < 4; i++) {
+        int x = rpm_x(ticks[i]) - 1;
+        if (x < RPM_BAR_X) x = RPM_BAR_X;
+        if (x > RPM_BAR_X + RPM_BAR_W - 2) x = RPM_BAR_X + RPM_BAR_W - 2;
+        make_rect(screen, x, RPM_BAR_Y + RPM_BAR_H + 3, 2, 6, C_TEXT, 0);
+    }
+    /* Gear: big value with "GEAR" under it (88 px: digits y+3 .. y+66). */
+    s_gear_value = make_text(screen, "-", RPM_BAR_X, 48, 120, 81,
+                             &lv_font_dinish_bold_88, C_ORANGE, LV_TEXT_ALIGN_LEFT);
+    make_text(screen, "GEAR", RPM_BAR_X, 124, 80, 24,
+              &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
+
+    /* Speed under the buttons, right-aligned to their right edge, with
+       "km/h" under it. */
+    s_speed_value = make_text(screen, "--", 612, 60, 180, 81,
+                              &lv_font_dinish_bold_88, C_TEXT, LV_TEXT_ALIGN_RIGHT);
+    make_text(screen, "km/h", 692, 136, 100, 24,
+              &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_RIGHT);
+}
+
+void lean_view_set_engine(bool rpm_valid, uint32_t rpm, bool gear_valid, int gear,
+                          bool speed_valid, float kmh)
+{
+    if (s_gear_value == NULL) {
+        return;
+    }
+    int lit = 0;
+    if (rpm_valid) {
+        if (rpm > RPM_BAR_MAX) rpm = RPM_BAR_MAX;
+        lit = (int)((rpm * RPM_SEGMENTS + RPM_BAR_MAX / 2) / RPM_BAR_MAX);
+    }
+    if (lit != s_rpm_lit) {
+        for (int i = 0; i < RPM_SEGMENTS; i++) {
+            const bool on = i < lit;
+            if (s_rpm_lit < 0 || (i < s_rpm_lit) != on) {
+                const uint32_t c = !on ? C_BAR_OFF : i < 10 ? C_GREEN : i < 14 ? C_YELLOW : C_RED;
+                lv_obj_set_style_bg_color(s_rpm_segments[i], lv_color_hex(c), LV_PART_MAIN);
+            }
+        }
+        s_rpm_lit = lit;
+    }
+
+    const int shown = gear_valid && gear >= 0 && gear <= 6 ? gear : -1;
+    if (shown != s_gear_shown) {
+        s_gear_shown = shown;
+        char text[8];
+        if (shown < 0) {
+            snprintf(text, sizeof(text), "-");
+        } else if (shown == 0) {
+            snprintf(text, sizeof(text), "N");
+        } else {
+            snprintf(text, sizeof(text), "%d", shown);
+        }
+        lv_label_set_text(s_gear_value, text);
+        /* Neutral in green, like the main screen. */
+        lv_obj_set_style_text_color(s_gear_value,
+                                    lv_color_hex(shown == 0 ? C_GREEN : C_ORANGE),
+                                    LV_PART_MAIN);
+    }
+
+    const int speed = speed_valid ? (int)lroundf(kmh < 0.0f ? 0.0f : kmh) : -1;
+    if (speed != s_speed_shown) {
+        s_speed_shown = speed;
+        char text[12];
+        if (speed < 0) {
+            snprintf(text, sizeof(text), "--");
+        } else {
+            snprintf(text, sizeof(text), "%d", speed);
+        }
+        lv_label_set_text(s_speed_value, text);
+    }
 }
 
 lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
@@ -431,10 +563,10 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
 
     /* Peak lean numbers either side of the bike, level with the
        silencer; created before the outline so the bike draws over them. */
-    /* Speed and RPM at the peak, two lines above the caption. */
-    s_peak_context[0] = make_text(screen, "", 30, 281, 210, 48,
+    /* Speed, RPM and gear at the peak, three lines above the caption. */
+    s_peak_context[0] = make_text(screen, "", 30, 257, 210, 72,
                                   &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_RIGHT);
-    s_peak_context[1] = make_text(screen, "", 560, 281, 210, 48,
+    s_peak_context[1] = make_text(screen, "", 560, 257, 210, 72,
                                   &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
     s_peak_caption[0] = make_text(screen, "", 30, 331, 210, 24,
                                   &lv_font_dinish_semibold_20, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
@@ -451,16 +583,12 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
     }
     s_pointer = make_line(screen, C_ORANGE, 5);
 
-    /* Angle readout top left (in place of a title), side next to it. */
-    s_value = make_text(screen, "--°", 16, 4, 110, 48,
-                        &lv_font_dinish_semibold_40, C_TEXT, LV_TEXT_ALIGN_LEFT);
-    lv_obj_set_width(s_value, LV_SIZE_CONTENT);
-    s_side = make_text(screen, "", 100, 20, 80, 24,
-                       &lv_font_dinish_semibold_20, C_ORANGE, LV_TEXT_ALIGN_LEFT);
+    create_rpm_bar(screen);
 
-    s_status = make_text(screen, "", 16, 60, 330, 44,
+    /* Status / calibration hint: one line under the ground line. */
+    s_status = make_text(screen, "", 16, 456, 768, 22,
                          &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    lv_label_set_long_mode(s_status, LV_LABEL_LONG_WRAP);
+    lv_label_set_long_mode(s_status, LV_LABEL_LONG_DOT);
 
     /* Gesture catcher below the header. */
     lv_obj_t *catcher = lv_obj_create(screen);
@@ -486,7 +614,7 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
 
 void lean_view_set(bool valid, float deg)
 {
-    if (s_value == NULL) {
+    if (s_pointer == NULL) {
         return;
     }
     if (!valid) {
@@ -507,20 +635,6 @@ void lean_view_set(bool valid, float deg)
 
     apply_angle(deg);
     lv_obj_set_hidden(s_pointer, !valid);
-
-    if (valid) {
-        char text[16];
-        const int whole = (int)lroundf(fabsf(deg));
-        snprintf(text, sizeof(text), "%d°", whole);
-        lv_label_set_text(s_value, text);
-        lv_label_set_text(s_side, whole == 0 ? "" : deg > 0 ? "RIGHT" : "LEFT");
-    } else {
-        lv_label_set_text(s_value, "--°");
-        lv_label_set_text(s_side, "");
-    }
-    /* Side word right after the number, on its baseline. */
-    lv_obj_update_layout(s_value);
-    lv_obj_set_x(s_side, lv_obj_get_x(s_value) + lv_obj_get_width(s_value) + 6);
 }
 
 void lean_view_set_status(const char *text)

@@ -93,11 +93,12 @@ static lv_obj_t *make_text(lv_obj_t *parent, const char *text, int x, int y,
     return label;
 }
 
-/* Group headings above the column headers: the group names (DINish Bold 28)
-   at y = 8, level with the RIDE HISTORY title, and the AVG / MAX sub-headings of LEAN (DINish 16) at y = 29,
-   just above the column headers. */
-#define GROUP_Y      8
-#define SUBGROUP_Y   29
+/* Group headings: the group names (DINish Bold 28) at y = 14, just below
+   the level of the RIDE HISTORY title. LEAN's AVG / MAX (DINish 16) sit on the column
+   header row (y = 50, with SPEED's AVG / MAX), centred between their L and
+   R headers: "L AVG R  L MAX R". */
+#define GROUP_Y      14
+#define SUBGROUP_Y   50
 
 /* A heading centred over columns first..last: from the left end of the
    first column's (right-aligned) header text to the last column's right

@@ -29,14 +29,17 @@ typedef struct {
     bool calibrated;   /* axes known (both steps done) */
     bool valid;        /* lean value usable */
     float lean_deg;    /* positive = right */
-    float peak_left;   /* largest left lean at >= 10 km/h since boot / reset, deg */
+    /* Largest lean held for 0.2 s at >= 10 km/h since boot / reset, deg. */
+    float peak_left;
     float peak_right;  /* largest right lean, deg (>= 0) */
-    /* Wheel speed (km/h, -1 = unknown) and RPM (0 = engine off or no data)
-       at the moment each peak was set. */
+    /* Wheel speed (km/h, -1 = unknown), RPM (0 = engine off or no data)
+       and gear at the moment each peak was set. */
     float peak_left_kmh;
     float peak_right_kmh;
     uint16_t peak_left_rpm;
     uint16_t peak_right_rpm;
+    int8_t peak_left_gear;   /* 0 = N, 1..6, -1 = unknown */
+    int8_t peak_right_gear;
     const char *message; /* status / calibration hint for the screen */
 } imu_lean_view_t;
 
@@ -45,6 +48,10 @@ typedef struct {
 esp_err_t imu_lean_start(void);
 
 void imu_lean_get(imu_lean_view_t *view);
+
+/* Largest left / right lean held for 0.2 s at >= 10 km/h since the last
+   call (0 = none), then starts over. For the ride history. */
+void imu_lean_take_held_peaks(float *left, float *right);
 
 /* Requests a calibration step; it averages about 1 s of samples. */
 void imu_lean_calibrate(imu_cal_step_t step);
