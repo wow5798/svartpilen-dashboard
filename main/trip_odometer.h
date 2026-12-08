@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "ride_history.h"
 
 /*
  * Today's riding distance (integrated from the CAN wheel speed) and riding
@@ -38,9 +39,15 @@ typedef struct {
     uint32_t fast_m;   /* today's distance / time at >= 50 km/h */
     uint32_t fast_s;
     float max_kmh;     /* today's top speed */
+    ride_moment_t at_max_kmh;     /* the bike at today's records */
+    ride_moment_t at_peak_left;
+    ride_moment_t at_peak_right;
 } trip_odometer_view_t;
 
 void trip_odometer_get(trip_odometer_view_t *view);
+
+/* Today's tracks around the largest left / right lean (valid = 0: none). */
+void trip_odometer_get_tracks(ride_tracks_t *tracks);
 
 /* Clears today's values (distance, times, lean and speed figures) and
    saves. Done by the trip task within about 100 ms. */

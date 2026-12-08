@@ -12,6 +12,15 @@
  * trip_odometer until midnight / the next sync on a later date.
  */
 
+/* The bike at a record moment (top speed, largest lean). */
+typedef struct {
+    bool valid;       /* false: not recorded (days before 2026-12-09) */
+    int8_t gear;      /* 0 = N, 1..6, -1 = unknown */
+    uint16_t rpm;     /* 0 = engine off / no data */
+    float kmh;        /* wheel speed, < 0 = unknown */
+    float lean;       /* deg, + = right; NAN = unknown */
+} ride_moment_t;
+
 typedef struct {
     uint32_t date;    /* yyyymmdd */
     uint32_t meters;
@@ -30,9 +39,34 @@ typedef struct {
     uint32_t fast_m;  /* distance at >= 50 km/h */
     uint32_t fast_s;  /* time at >= 50 km/h */
     float max_kmh;    /* top speed of the day (0 = none) */
+    ride_moment_t at_max_kmh;     /* gear / rpm / lean at the top speed */
+    ride_moment_t at_peak_left;   /* gear / rpm / speed at the largest lean */
+    ride_moment_t at_peak_right;
 } ride_day_t;
 
 #define RIDE_HISTORY_MIN_M 100   /* shorter days are not kept */
+
+/* The path around a largest lean, dead-reckoned from the gyro yaw rate
+   and the wheel speed (no GPS: the shape of the corner, not a map).
+   RIDE_TRACK_POINTS samples at RIDE_TRACK_HZ, about 10 s before and after
+   the peak. */
+#define RIDE_TRACK_HZ      5
+#define RIDE_TRACK_POINTS  100
+#define RIDE_TRACK_DAYS    30    /* days whose tracks are kept */
+
+typedef struct {
+    uint8_t valid;
+    uint8_t peak_index;                    /* point of the peak */
+    uint8_t heading[RIDE_TRACK_POINTS];    /* 360/256 deg steps from the first
+                                              point, + = turned left */
+    uint8_t kmh[RIDE_TRACK_POINTS];
+    int8_t lean[RIDE_TRACK_POINTS];        /* deg, + = right */
+} ride_track_t;
+
+typedef struct {
+    ride_track_t left;    /* around the largest left lean */
+    ride_track_t right;
+} ride_tracks_t;
 
 /* Opens the partition and loads the days into RAM. */
 esp_err_t ride_history_start(void);
@@ -40,6 +74,13 @@ esp_err_t ride_history_start(void);
 /* Stores (replaces) a finished day. Days under RIDE_HISTORY_MIN_M (shown
    as 0.0 km) are not kept. Safe from any task except an ISR. */
 void ride_history_record(const ride_day_t *day);
+
+/* Stores the tracks of a day (only the RIDE_TRACK_DAYS newest days keep
+   theirs). */
+void ride_history_record_tracks(uint32_t date, const ride_tracks_t *tracks);
+
+/* Reads the tracks of a stored day; false if there are none. */
+bool ride_history_get_tracks(uint32_t date, ride_tracks_t *tracks);
 
 /* Removes a stored day (RAM and flash). Returns false if not found. */
 bool ride_history_delete(uint32_t date);
@@ -54,5 +95,6 @@ int ride_history_get(int first, ride_day_t *out, int max);
 /* Sums (and largest peaks) over the stored days of month yyyymm. */
 void ride_history_month_total(uint32_t yyyymm, ride_day_t *total);
 
-/* Adds day into total: sums, and the larger of the peaks. */
+/* Adds day into total: sums, and the larger of the peaks (with their
+   moments). */
 void ride_history_accumulate(ride_day_t *total, const ride_day_t *day);

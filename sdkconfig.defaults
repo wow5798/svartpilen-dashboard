@@ -19,6 +19,12 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 # end of Partition Table
 
 #
+# Bootloader: a firmware written from the SD card that resets before it
+# confirms itself (fw_update.c, after 20 s) is rolled back.
+#
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+#
 # Core dump: saved to the "coredump" partition on a crash
 #
 CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
@@ -104,6 +110,9 @@ CONFIG_LV_COLOR_DEPTH_16=y
 # end of Color Settings
 
 CONFIG_LV_DEF_REFR_PERIOD=15
+
+# Screenshots (swipe up) render the screen with lv_snapshot.
+CONFIG_LV_USE_SNAPSHOT=y
 
 #
 # SW

@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "esp_err.h"
+#include "ride_history.h"
 
 /*
  * Lean angle from an MPU-6050 on the board I2C bus (external connector,
@@ -49,9 +50,27 @@ esp_err_t imu_lean_start(void);
 
 void imu_lean_get(imu_lean_view_t *view);
 
+/* A held peak and the bike at that moment. */
+typedef struct {
+    float deg;      /* 0 = none */
+    float kmh;      /* < 0 = unknown */
+    uint16_t rpm;   /* 0 = engine off / no data */
+    int8_t gear;    /* 0 = N, 1..6, -1 = unknown */
+} imu_held_peak_t;
+
 /* Largest left / right lean held for 0.2 s at >= 10 km/h since the last
-   call (0 = none), then starts over. For the ride history. */
-void imu_lean_take_held_peaks(float *left, float *right);
+   call (deg 0 = none), with speed / RPM / gear when it was reached, then
+   starts over. For the ride history. */
+void imu_lean_take_held_peaks(imu_held_peak_t *left, imu_held_peak_t *right);
+
+/* Track capture: a held lean above the floor (the day's largest so far,
+   set by the trip odometer) starts recording the path around it; the
+   track is ready RIDE_TRACK_POINTS / 2 samples (10 s) after the peak. */
+void imu_lean_set_track_floor(float left_deg, float right_deg);
+
+/* A finished track for side 0 = left, 1 = right, and its peak (deg).
+   Returns false when none is ready; a ready one is handed out once. */
+bool imu_lean_take_track(int side, ride_track_t *track, float *peak_deg);
 
 /* Requests a calibration step; it averages about 1 s of samples. */
 void imu_lean_calibrate(imu_cal_step_t step);

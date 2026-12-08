@@ -6,6 +6,7 @@
 #include <time.h>
 
 #include "esp_err.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "ble_ams.h"
 #include "ble_ancs.h"
@@ -13,11 +14,13 @@
 #include "can_bus.h"
 #include "di_button.h"
 #include "fuel_gauge.h"
+#include "fw_update.h"
 #include "history_view.h"
 #include "imu_lean.h"
 #include "lean_view.h"
 #include "sys_diag.h"
 #include "ride_history.h"
+#include "sd_card.h"
 #include "trip_odometer.h"
 #include "esp_lv_adapter.h"
 #include "lvgl.h"
@@ -407,8 +410,110 @@ static void fuel_touch_event(lv_event_t *event)
     }
 }
 
+/* Screenshot (swipe up on the dashboard / lean screen) and firmware
+   update notices, on the top layer so they are not in the picture. */
+static lv_obj_t *notice_toast;
+static uint32_t notice_toast_until_ms;
+static lv_obj_t *update_overlay;
+static lv_obj_t *update_label;
+
+static void show_toast(const char *text)
+{
+    lv_label_set_text(notice_toast, text);
+    lv_obj_set_hidden(notice_toast, false);
+    notice_toast_until_ms = esp_log_timestamp() + 1500;
+}
+
+static void take_screenshot(void)
+{
+    if (!sd_card_mounted()) {
+        show_toast("NO SD CARD");
+        return;
+    }
+    const int w = EXAMPLE_LCD_H_RES;
+    const int h = EXAMPLE_LCD_V_RES;
+    const uint32_t stride = lv_draw_buf_width_to_stride(w, LV_COLOR_FORMAT_RGB565);
+    const uint32_t size = stride * h;
+    uint16_t *px = heap_caps_aligned_alloc(16, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (px == NULL) {
+        show_toast("SCREENSHOT: NO MEMORY");
+        return;
+    }
+    lv_draw_buf_t buf;
+    if (lv_draw_buf_init(&buf, w, h, LV_COLOR_FORMAT_RGB565, stride, px, size) != LV_RESULT_OK ||
+        lv_snapshot_take_to_draw_buf(lv_screen_active(), LV_COLOR_FORMAT_RGB565, &buf) !=
+            LV_RESULT_OK ||
+        !sd_card_save_screenshot(px, w, h)) {
+        heap_caps_free(px);
+        show_toast("SCREENSHOT FAILED");
+        return;
+    }
+    show_toast("SAVING SCREENSHOT...");
+}
+
+static void create_notices(void)
+{
+    notice_toast = lv_label_create(lv_layer_top());
+    lv_obj_set_style_text_font(notice_toast, &lv_font_dinish_semibold_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(notice_toast, lv_color_hex(C_TEXT), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(notice_toast, lv_color_hex(0x15212D), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(notice_toast, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(notice_toast, lv_color_hex(C_ORANGE), LV_PART_MAIN);
+    lv_obj_set_style_border_width(notice_toast, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(notice_toast, 10, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(notice_toast, 20, LV_PART_MAIN);
+    lv_obj_set_style_pad_ver(notice_toast, 10, LV_PART_MAIN);
+    lv_obj_align(notice_toast, LV_ALIGN_BOTTOM_MID, 0, -24);
+    lv_obj_set_hidden(notice_toast, true);
+
+    update_overlay = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(update_overlay);
+    lv_obj_set_size(update_overlay, EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES);
+    lv_obj_set_style_bg_color(update_overlay, lv_color_hex(0x080E15), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(update_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    update_label = lv_label_create(update_overlay);
+    lv_obj_set_style_text_font(update_label, &lv_font_dinish_semibold_40, LV_PART_MAIN);
+    lv_obj_set_style_text_color(update_label, lv_color_hex(C_ORANGE), LV_PART_MAIN);
+    lv_obj_set_style_text_align(update_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_center(update_label);
+    lv_obj_set_hidden(update_overlay, true);
+}
+
+/* Toast timeout, screenshot result, firmware update progress. */
+static void toast_ui_update(lv_timer_t *timer)
+{
+    (void)timer;
+    const int shot = sd_card_take_screenshot_result();
+    if (shot > 0) {
+        char text[40];
+        snprintf(text, sizeof(text), "SAVED SS%05d.JPG", shot);
+        show_toast(text);
+    } else if (shot < 0) {
+        show_toast("SCREENSHOT FAILED");
+    }
+    if (!lv_obj_has_flag(notice_toast, LV_OBJ_FLAG_HIDDEN) &&
+        (int32_t)(esp_log_timestamp() - notice_toast_until_ms) >= 0) {
+        lv_obj_set_hidden(notice_toast, true);
+    }
+
+    static int shown_progress = -2;
+    const int progress = fw_update_progress();
+    if (progress != shown_progress) {
+        shown_progress = progress;
+        if (progress >= 0) {
+            char text[64];
+            snprintf(text, sizeof(text), "FIRMWARE UPDATE\n%d %%%s", progress,
+                     progress >= 100 ? "\nRESTARTING" : "");
+            lv_label_set_text(update_label, text);
+            lv_obj_center(update_label);
+        }
+        lv_obj_set_hidden(update_overlay, progress < 0);
+    }
+}
+
 /* Left swipe on the dashboard (below the header) opens the ride
-   history screen, a right swipe the lean-angle screen. Ignored
+   history screen, a right swipe the lean-angle screen, a swipe up saves
+   a screenshot. Ignored
    while the refuel overlay is open. */
 static void dash_gesture_event(lv_event_t *event)
 {
@@ -423,6 +528,8 @@ static void dash_gesture_event(lv_event_t *event)
         lv_screen_load(history_screen);
     } else if (lean_screen != NULL && dir == LV_DIR_RIGHT) {
         lv_screen_load(lean_screen);
+    } else if (dir == LV_DIR_TOP) {
+        take_screenshot();
     }
 }
 
@@ -452,15 +559,18 @@ static void lean_cal_event(lv_event_t *event)
     }
 }
 
-/* Left swipe on the lean-angle screen returns to the dashboard. */
+/* Left swipe on the lean-angle screen returns to the dashboard; a swipe
+   up saves a screenshot. */
 static void lean_gesture_event(lv_event_t *event)
 {
     if (lv_event_get_code(event) != LV_EVENT_GESTURE) {
         return;
     }
-    if (lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_LEFT &&
-        dash_screen != NULL) {
+    const lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
+    if (dir == LV_DIR_LEFT && dash_screen != NULL) {
         lv_screen_load(dash_screen);
+    } else if (dir == LV_DIR_TOP) {
+        take_screenshot();
     }
 }
 
@@ -1091,6 +1201,8 @@ void app_main(void)
         lean_screen = lean_view_create(lean_gesture_event, lean_cal_event);
         lv_timer_create(can_ui_update, 100, NULL);
         lv_timer_create(clock_ui_update, 1000, NULL);
+        create_notices();
+        lv_timer_create(toast_ui_update, 200, NULL);
         esp_lv_adapter_unlock();
     }
 
@@ -1122,6 +1234,15 @@ void app_main(void)
     esp_err_t history_result = ride_history_start();
     if (history_result != ESP_OK) {
         ESP_LOGE(TAG, "Ride history unavailable: %s", esp_err_to_name(history_result));
+    }
+
+    /* A firmware written from the SD card is kept once it has run a while. */
+    fw_update_confirm_later();
+
+    /* microSD: CSV copy of the ride history (RIDES.CSV), if a card is in. */
+    esp_err_t sd_result = sd_card_start();
+    if (sd_result != ESP_OK) {
+        ESP_LOGE(TAG, "SD card task unavailable: %s", esp_err_to_name(sd_result));
     }
 
     /* Today's distance: restored from NVS, integrated from CAN wheel speed. */

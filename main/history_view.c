@@ -1,6 +1,7 @@
 #include "history_view.h"
 
 #include <inttypes.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -8,6 +9,7 @@
 #include "trip_odometer.h"
 
 LV_FONT_DECLARE(lv_font_dinish_bold_28);
+LV_FONT_DECLARE(lv_font_dinish_bold_88);
 LV_FONT_DECLARE(lv_font_dinish_semibold_16);
 LV_FONT_DECLARE(lv_font_dinish_semibold_20);
 LV_FONT_DECLARE(lv_font_dinish_semibold_28);
@@ -77,6 +79,44 @@ static lv_obj_t *s_confirm;
 static lv_obj_t *s_confirm_text;
 static uint32_t s_delete_date;
 static bool s_delete_today;
+
+/* Tap on a row: detail of that day (or the month), as shown. */
+static ride_day_t s_row_day[ROWS];
+static bool s_row_has_day[ROWS];
+static ride_day_t s_month_day;
+static bool s_month_has_day;
+static bool s_gestured;        /* this touch was a swipe: no tap */
+static lv_obj_t *s_detail;
+static lv_obj_t *s_detail_date;
+static lv_obj_t *s_detail_wday;
+
+/* Detail cards: the record value and three facts at that moment. */
+enum { CARD_SPEED, CARD_LEAN_L, CARD_LEAN_R, CARDS };
+#define CARD_FACTS 3
+static lv_obj_t *s_card_value[CARDS];
+static lv_obj_t *s_card_fact[CARDS][CARD_FACTS];
+
+/* Tracks of the day in the detail (none for the month), and the track
+   view: one short line per step, coloured by the lean there. */
+static ride_tracks_t s_detail_tracks;
+static float s_detail_peak[2];
+static uint32_t s_detail_day;
+#define TRACK_SEGS (RIDE_TRACK_POINTS - 1)
+#define TRACK_X    24          /* drawing area in the track box */
+#define TRACK_Y    64
+#define TRACK_W    704
+#define TRACK_H    316
+static lv_obj_t *s_track;
+static lv_obj_t *s_track_title;
+static lv_obj_t *s_track_note;
+static lv_obj_t *s_track_seg[TRACK_SEGS];
+static lv_point_precise_t s_track_pts[TRACK_SEGS][2];
+static lv_obj_t *s_track_start;
+static lv_obj_t *s_track_peak;
+static lv_obj_t *s_track_peak_label;
+static lv_obj_t *s_track_start_label;
+static lv_obj_t *s_track_scale;
+static lv_obj_t *s_track_scale_label;
 
 static lv_obj_t *make_text(lv_obj_t *parent, const char *text, int x, int y,
                            int w, int h, const lv_font_t *font, uint32_t color,
@@ -267,6 +307,9 @@ static void today_as_day(const trip_odometer_view_t *today, ride_day_t *out)
         .fast_m = today->fast_m,
         .fast_s = today->fast_s,
         .max_kmh = today->max_kmh,
+        .at_max_kmh = today->at_max_kmh,
+        .at_peak_left = today->at_peak_left,
+        .at_peak_right = today->at_peak_right,
     };
 }
 
@@ -302,6 +345,7 @@ static void refresh(void)
         date_text[0] = '\0';
         s_row_date[r] = 0;
         s_row_today[r] = is_today;
+        s_row_has_day[r] = false;
         if (is_today) {
             if (today.date_known) {
                 format_date(today.date, date_text, sizeof(date_text));
@@ -317,6 +361,11 @@ static void refresh(void)
         const uint32_t row_date = is_today ? (today.date_known ? today.date : 0)
                                            : s_row_date[r];
         show_row(&s_rows[r], date_text, day, row_date);
+        if (day != NULL) {
+            s_row_day[r] = *day;
+            s_row_day[r].date = row_date;
+            s_row_has_day[r] = true;
+        }
         const uint32_t date_color = is_today ? C_ORANGE : C_TEXT;
         const int weekday = weekday_of(row_date);
         lv_obj_set_style_text_color(s_rows[r].date, lv_color_hex(date_color), LV_PART_MAIN);
@@ -334,8 +383,11 @@ static void refresh(void)
         snprintf(date_text, sizeof(date_text), "%04" PRIu32 "/%02" PRIu32,
                  today.date / 10000, (today.date / 100) % 100);
         show_row(&s_month, date_text, &month, 0);
+        s_month_day = month;
+        s_month_has_day = true;
     } else {
         show_row(&s_month, "----/--", NULL, 0);
+        s_month_has_day = false;
     }
 
     char text[32];
@@ -356,6 +408,7 @@ static void gesture_event(lv_event_t *event)
     if (lv_event_get_code(event) != LV_EVENT_GESTURE) {
         return;
     }
+    s_gestured = true;
     const lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
     if (dir == LV_DIR_RIGHT && s_back != NULL) {
         lv_screen_load(s_back);
@@ -378,21 +431,31 @@ static void close_confirm(void)
     s_delete_today = false;
 }
 
+#define ROW_MONTH -2
+
+/* Row under the touch point: 0..ROWS-1, ROW_MONTH, or -1. */
+static int row_at_touch(void)
+{
+    lv_point_t point;
+    lv_indev_get_point(lv_indev_active(), &point);
+    for (int i = 0; i < ROWS; i++) {
+        const int y = row_y(i) - (ROW_H - 26) / 2;
+        if (point.y >= y && point.y < y + ROW_H) {
+            return i;
+        }
+    }
+    if (point.y >= 440) {   /* month footer panel */
+        return ROW_MONTH;
+    }
+    return -1;
+}
+
 /* Long press on a row: ask before deleting that day (today: clear its
    values). */
 static void long_press_event(lv_event_t *event)
 {
     (void)event;
-    lv_point_t point;
-    lv_indev_get_point(lv_indev_active(), &point);
-    int r = -1;
-    for (int i = 0; i < ROWS; i++) {
-        const int y = row_y(i) - (ROW_H - 26) / 2;
-        if (point.y >= y && point.y < y + ROW_H) {
-            r = i;
-            break;
-        }
-    }
+    const int r = row_at_touch();
     if (r < 0 || (!s_row_today[r] && s_row_date[r] == 0)) {
         return;
     }
@@ -478,10 +541,447 @@ static void create_confirm(lv_obj_t *screen)
     lv_obj_add_flag(s_confirm, LV_OBJ_FLAG_HIDDEN);
 }
 
+/* ---- Detail of a day: the bike at the top speed and at each largest
+   lean. ---- */
+
+static void format_gear(const ride_moment_t *m, char *out, size_t size)
+{
+    if (!m->valid || m->gear < 0) {
+        snprintf(out, size, "--");
+    } else if (m->gear == 0) {
+        snprintf(out, size, "N");
+    } else {
+        snprintf(out, size, "%d", m->gear);
+    }
+}
+
+static void format_rpm(const ride_moment_t *m, char *out, size_t size)
+{
+    if (m->valid && m->rpm > 0) {
+        snprintf(out, size, "%u rpm", (unsigned int)m->rpm);
+    } else {
+        snprintf(out, size, "-- rpm");
+    }
+}
+
+static void fill_card(int card, bool has_value, const char *value,
+                      const ride_moment_t *m)
+{
+    lv_label_set_text(s_card_value[card], has_value ? value : "--");
+    char text[3][24];
+    if (!has_value) {
+        snprintf(text[0], sizeof(text[0]), "--");
+        snprintf(text[1], sizeof(text[1]), "-- rpm");
+        snprintf(text[2], sizeof(text[2]), "--");
+    } else {
+        format_gear(m, text[0], sizeof(text[0]));
+        format_rpm(m, text[1], sizeof(text[1]));
+        if (card == CARD_SPEED) {
+            /* Lean at the top speed. */
+            if (!m->valid || isnan(m->lean)) {
+                snprintf(text[2], sizeof(text[2]), "--");
+            } else {
+                const int deg = (int)lroundf(fabsf(m->lean));
+                snprintf(text[2], sizeof(text[2]), "%s%d" DEG,
+                         deg == 0 ? "" : m->lean > 0.0f ? "R " : "L ", deg);
+            }
+        } else if (m->valid && m->kmh >= 0.0f) {
+            snprintf(text[2], sizeof(text[2]), "%d km/h", (int)lroundf(m->kmh));
+        } else {
+            snprintf(text[2], sizeof(text[2]), "-- km/h");
+        }
+    }
+    for (int i = 0; i < CARD_FACTS; i++) {
+        lv_label_set_text(s_card_fact[card][i], text[i]);
+    }
+}
+
+static void show_detail(const ride_day_t *day, bool month)
+{
+    s_detail_day = month ? 0 : day->date;
+    s_detail_peak[0] = day->peak_left;
+    s_detail_peak[1] = day->peak_right;
+    char text[32];
+    if (month) {
+        /* Month totals carry yyyymm. */
+        snprintf(text, sizeof(text), "%04" PRIu32 "/%02" PRIu32 "  MONTH",
+                 day->date / 100, day->date % 100);
+        lv_label_set_text(s_detail_wday, "");
+    } else if (day->date == 0) {
+        snprintf(text, sizeof(text), "----/--/--");
+        lv_label_set_text(s_detail_wday, "");
+    } else {
+        format_date(day->date, text, sizeof(text));
+        lv_label_set_text(s_detail_wday, weekday_kanji(day->date));
+        const int weekday = weekday_of(day->date);
+        lv_obj_set_style_text_color(s_detail_wday,
+                                    lv_color_hex(weekday == 0 ? C_SUNDAY :
+                                                 weekday == 6 ? C_SATURDAY : C_TEXT),
+                                    LV_PART_MAIN);
+    }
+    lv_label_set_text(s_detail_date, text);
+    lv_obj_update_layout(s_detail_date);
+    lv_obj_set_x(s_detail_wday, lv_obj_get_x(s_detail_date) +
+                                lv_obj_get_width(s_detail_date) + 8);
+
+    char value[16];
+    snprintf(value, sizeof(value), "%d", (int)lroundf(day->max_kmh));
+    fill_card(CARD_SPEED, day->max_kmh > 0.0f, value, &day->at_max_kmh);
+    snprintf(value, sizeof(value), "%d" DEG, (int)lroundf(day->peak_left));
+    fill_card(CARD_LEAN_L, day->peak_left > 0.0f, value, &day->at_peak_left);
+    snprintf(value, sizeof(value), "%d" DEG, (int)lroundf(day->peak_right));
+    fill_card(CARD_LEAN_R, day->peak_right > 0.0f, value, &day->at_peak_right);
+
+    lv_obj_remove_flag(s_detail, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void close_detail(void)
+{
+    if (s_detail != NULL) {
+        lv_obj_add_flag(s_detail, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void detail_click_event(lv_event_t *event)
+{
+    (void)event;
+    close_detail();
+}
+
+static void pressed_event(lv_event_t *event)
+{
+    (void)event;
+    s_gestured = false;
+}
+
+/* Tap on a row (not a swipe, not a long press): its detail. */
+static void tap_event(lv_event_t *event)
+{
+    (void)event;
+    if (s_gestured) {
+        return;
+    }
+    const int r = row_at_touch();
+    memset(&s_detail_tracks, 0, sizeof(s_detail_tracks));
+    if (r == ROW_MONTH && s_month_has_day) {
+        show_detail(&s_month_day, true);   /* tracks are per day */
+    } else if (r >= 0 && s_row_has_day[r]) {
+        if (s_row_today[r]) {
+            trip_odometer_get_tracks(&s_detail_tracks);
+        } else {
+            ride_history_get_tracks(s_row_date[r], &s_detail_tracks);
+        }
+        show_detail(&s_row_day[r], false);
+    }
+}
+
+/* ---- Track view ---- */
+
+static uint32_t lean_color(int deg)
+{
+    deg = deg < 0 ? -deg : deg;
+    return deg >= 40 ? 0xF04444 : deg >= 30 ? C_ORANGE : deg >= 20 ? 0xF2C313
+         : deg >= 10 ? 0x16C75B : 0x7A8794;
+}
+
+static void place_dot(lv_obj_t *dot, float x, float y)
+{
+    const int32_t size = lv_obj_get_width(dot);
+    lv_obj_set_pos(dot, (int32_t)lroundf(x) - size / 2, (int32_t)lroundf(y) - size / 2);
+}
+
+/* Dead-reckons the points (metres, start heading up) and draws them
+   scaled into the area. */
+static void show_track(int side)
+{
+    const ride_track_t *t = side == 0 ? &s_detail_tracks.left : &s_detail_tracks.right;
+    char text[48];
+    snprintf(text, sizeof(text), "MAX LEAN %s  %d" DEG, side == 0 ? "L" : "R",
+             (int)lroundf(s_detail_peak[side]));
+    lv_label_set_text(s_track_title, text);
+
+    static float px[RIDE_TRACK_POINTS];
+    static float py[RIDE_TRACK_POINTS];
+    float min_x = 0, max_x = 0, min_y = 0, max_y = 0;
+    float path_m = 0.0f;
+    if (t->valid) {
+        float heading = 0.0f;   /* deg, + = left */
+        px[0] = py[0] = 0.0f;
+        for (int i = 1; i < RIDE_TRACK_POINTS; i++) {
+            const float step_deg = (int8_t)(uint8_t)(t->heading[i] - t->heading[i - 1]) *
+                                   (360.0f / 256.0f);
+            const float mid = (heading + step_deg / 2.0f) * (float)M_PI / 180.0f;
+            heading += step_deg;
+            const float dist = t->kmh[i - 1] / 3.6f / RIDE_TRACK_HZ;
+            path_m += dist;
+            /* Up = +y; a left turn (+) rotates counter-clockwise. */
+            px[i] = px[i - 1] - sinf(mid) * dist;
+            py[i] = py[i - 1] + cosf(mid) * dist;
+            min_x = fminf(min_x, px[i]);
+            max_x = fmaxf(max_x, px[i]);
+            min_y = fminf(min_y, py[i]);
+            max_y = fmaxf(max_y, py[i]);
+        }
+    }
+    const bool drawable = t->valid && path_m >= 5.0f;
+    if (!drawable) {
+        lv_label_set_text(s_track_note, t->valid ? "NO MOVEMENT RECORDED"
+                          : s_detail_day == 0 ? "TRACKS ARE KEPT PER DAY"
+                          : "NO TRACK FOR THIS DAY");
+    } else {
+        snprintf(text, sizeof(text), "%.0f m, %d s", path_m,
+                 RIDE_TRACK_POINTS / RIDE_TRACK_HZ);
+        lv_label_set_text(s_track_note, text);
+    }
+    lv_obj_set_hidden(s_track_start, !drawable);
+    lv_obj_set_hidden(s_track_start_label, !drawable);
+    lv_obj_set_hidden(s_track_peak, !drawable);
+    lv_obj_set_hidden(s_track_peak_label, !drawable);
+    lv_obj_set_hidden(s_track_scale, !drawable);
+    lv_obj_set_hidden(s_track_scale_label, !drawable);
+    for (int i = 0; i < TRACK_SEGS; i++) {
+        lv_obj_set_hidden(s_track_seg[i], !drawable);
+    }
+    if (drawable) {
+        const float w = fmaxf(max_x - min_x, 1.0f);
+        const float h = fmaxf(max_y - min_y, 1.0f);
+        float scale = fminf((TRACK_W - 40) / w, (TRACK_H - 40) / h);
+        scale = fminf(scale, 20.0f);   /* px per metre */
+        const float cx = TRACK_X + TRACK_W / 2.0f - (min_x + max_x) / 2.0f * scale;
+        const float cy = TRACK_Y + TRACK_H / 2.0f + (min_y + max_y) / 2.0f * scale;
+        for (int i = 0; i < RIDE_TRACK_POINTS; i++) {
+            px[i] = cx + px[i] * scale;
+            py[i] = cy - py[i] * scale;
+        }
+        for (int i = 0; i < TRACK_SEGS; i++) {
+            s_track_pts[i][0].x = px[i];
+            s_track_pts[i][0].y = py[i];
+            s_track_pts[i][1].x = px[i + 1];
+            s_track_pts[i][1].y = py[i + 1];
+            lv_line_set_points(s_track_seg[i], s_track_pts[i], 2);
+            lv_obj_set_style_line_color(s_track_seg[i],
+                                        lv_color_hex(lean_color(t->lean[i + 1])),
+                                        LV_PART_MAIN);
+        }
+        place_dot(s_track_start, px[0], py[0]);
+        lv_obj_set_pos(s_track_start_label, (int32_t)px[0] + 10, (int32_t)py[0] - 8);
+        const int pk = t->peak_index < RIDE_TRACK_POINTS ? t->peak_index : 0;
+        place_dot(s_track_peak, px[pk], py[pk]);
+        snprintf(text, sizeof(text), "%d" DEG " %d km/h",
+                 (int)lroundf(s_detail_peak[side]), t->kmh[pk]);
+        lv_label_set_text(s_track_peak_label, text);
+        /* Label on the outside of the turn (away from the centre). */
+        const bool label_left = px[pk] > TRACK_X + TRACK_W / 2.0f;
+        lv_obj_set_pos(s_track_peak_label,
+                       label_left ? (int32_t)px[pk] - 172 : (int32_t)px[pk] + 14,
+                       (int32_t)py[pk] - 12);
+        lv_obj_set_style_text_align(s_track_peak_label,
+                                    label_left ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_LEFT,
+                                    LV_PART_MAIN);
+
+        /* Scale bar: a round length of 60..150 px. */
+        static const int lengths[] = {2, 5, 10, 20, 50, 100, 200, 500, 1000};
+        int metres = lengths[0];
+        for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+            metres = lengths[i];
+            if (metres * scale >= 60.0f) {
+                break;
+            }
+        }
+        const int bar = (int)lroundf(metres * scale);
+        lv_obj_set_width(s_track_scale, bar);
+        lv_obj_set_x(s_track_scale, TRACK_X + TRACK_W - bar);
+        snprintf(text, sizeof(text), "%d m", metres);
+        lv_label_set_text(s_track_scale_label, text);
+    }
+    lv_obj_remove_flag(s_track, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void track_close_event(lv_event_t *event)
+{
+    (void)event;
+    lv_obj_add_flag(s_track, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void card_click_event(lv_event_t *event)
+{
+    show_track((int)(intptr_t)lv_event_get_user_data(event));
+}
+
+static lv_obj_t *make_dot(lv_obj_t *parent, int size, uint32_t color)
+{
+    lv_obj_t *dot = lv_obj_create(parent);
+    lv_obj_remove_style_all(dot);
+    lv_obj_set_size(dot, size, size);
+    lv_obj_set_style_radius(dot, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(dot, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(dot, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_remove_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+    return dot;
+}
+
+static void create_track_view(lv_obj_t *screen)
+{
+    s_track = lv_obj_create(screen);
+    lv_obj_remove_style_all(s_track);
+    lv_obj_set_pos(s_track, 0, 0);
+    lv_obj_set_size(s_track, 800, 480);
+    lv_obj_set_style_bg_color(s_track, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_track, LV_OPA_60, LV_PART_MAIN);
+    lv_obj_add_flag(s_track, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_track, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_track, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(s_track, track_close_event, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_track);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_pos(box, 24, 20);
+    lv_obj_set_size(box, 752, 440);
+    lv_obj_set_style_bg_color(box, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(box, lv_color_hex(C_LEAN), LV_PART_MAIN);
+    lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(box, 12, LV_PART_MAIN);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);
+
+    s_track_title = make_text(box, "", 24, 16, 400, 34, &lv_font_dinish_bold_28, C_LEAN,
+                              LV_TEXT_ALIGN_LEFT);
+    s_track_note = make_text(box, "", 400, 22, 328, 22, &lv_font_dinish_semibold_16,
+                             C_MUTED, LV_TEXT_ALIGN_RIGHT);
+
+    for (int i = 0; i < TRACK_SEGS; i++) {
+        lv_obj_t *line = lv_line_create(box);
+        lv_obj_remove_flag(line, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_line_width(line, 5, LV_PART_MAIN);
+        lv_obj_set_style_line_rounded(line, true, LV_PART_MAIN);
+        s_track_seg[i] = line;
+    }
+    s_track_start = make_dot(box, 12, C_TEXT);
+    s_track_start_label = make_text(box, "START", 0, 0, 80, 20, &lv_font_dinish_semibold_16,
+                                    C_TEXT, LV_TEXT_ALIGN_LEFT);
+    s_track_peak = make_dot(box, 16, C_TEXT);
+    lv_obj_set_style_border_color(s_track_peak, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_track_peak, 3, LV_PART_MAIN);
+    s_track_peak_label = make_text(box, "", 0, 0, 160, 26, &lv_font_dinish_semibold_20,
+                                   C_TEXT, LV_TEXT_ALIGN_LEFT);
+
+    /* Legend (lean colours) and scale bar along the bottom. */
+    static const struct { const char *text; int deg; } legend[] = {
+        {"<10" DEG, 0}, {"10" DEG, 10}, {"20" DEG, 20}, {"30" DEG, 30}, {"40" DEG "+", 40},
+    };
+    for (int i = 0; i < 5; i++) {
+        const int x = 24 + i * 84;
+        lv_obj_t *swatch = make_dot(box, 14, lean_color(legend[i].deg));
+        lv_obj_set_style_radius(swatch, 3, LV_PART_MAIN);
+        lv_obj_set_pos(swatch, x, 398);
+        make_text(box, legend[i].text, x + 20, 394, 60, 22, &lv_font_dinish_semibold_16,
+                  C_MUTED, LV_TEXT_ALIGN_LEFT);
+    }
+    s_track_scale = make_dot(box, 4, C_TEXT);
+    lv_obj_set_style_radius(s_track_scale, 0, LV_PART_MAIN);
+    lv_obj_set_y(s_track_scale, 404);
+    s_track_scale_label = make_text(box, "", TRACK_X + TRACK_W - 230, 380, 230, 20,
+                                    &lv_font_dinish_semibold_16, C_TEXT, LV_TEXT_ALIGN_RIGHT);
+    lv_obj_add_flag(s_track, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void make_card(lv_obj_t *parent, int card, int x, const char *title,
+                      uint32_t color, const char *unit, const char *const facts[CARD_FACTS])
+{
+    lv_obj_t *box = lv_obj_create(parent);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_pos(box, x, 72);
+    lv_obj_set_size(box, 224, 330);
+    lv_obj_set_style_bg_color(box, lv_color_hex(C_BG), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(box, lv_color_hex(color), LV_PART_MAIN);
+    lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(box, 10, LV_PART_MAIN);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    if (card == CARD_SPEED) {
+        lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);   /* taps close */
+    } else {
+        /* Lean cards open their track. */
+        lv_obj_add_flag(box, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_set_style_bg_color(box, lv_color_hex(C_PANEL), LV_STATE_PRESSED);
+        lv_obj_add_event_cb(box, card_click_event, LV_EVENT_CLICKED,
+                            (void *)(intptr_t)(card == CARD_LEAN_L ? 0 : 1));
+    }
+
+    make_text(box, title, 0, 14, 224, 26, &lv_font_dinish_bold_28, color,
+              LV_TEXT_ALIGN_CENTER);
+    s_card_value[card] = make_text(box, "--", 0, 46, 224, 81, &lv_font_dinish_bold_88,
+                                   C_TEXT, LV_TEXT_ALIGN_CENTER);
+    make_text(box, unit, 0, 128, 224, 24, &lv_font_dinish_semibold_20, C_MUTED,
+              LV_TEXT_ALIGN_CENTER);
+
+    lv_obj_t *rule = lv_obj_create(box);
+    lv_obj_remove_style_all(rule);
+    lv_obj_set_pos(rule, 16, 164);
+    lv_obj_set_size(rule, 192, 2);
+    lv_obj_set_style_bg_color(rule, lv_color_hex(C_LINE), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(rule, LV_OPA_COVER, LV_PART_MAIN);
+
+    for (int i = 0; i < CARD_FACTS; i++) {
+        const int y = 180 + i * 46;
+        make_text(box, facts[i], 18, y + 8, 90, 22, &lv_font_dinish_semibold_16, C_MUTED,
+                  LV_TEXT_ALIGN_LEFT);
+        s_card_fact[card][i] = make_text(box, "--", 80, y, 126, 34,
+                                         &lv_font_dinish_semibold_28, C_TEXT,
+                                         LV_TEXT_ALIGN_RIGHT);
+    }
+}
+
+/* Modal like the delete dialog; a tap anywhere closes it. */
+static void create_detail(lv_obj_t *screen)
+{
+    s_detail = lv_obj_create(screen);
+    lv_obj_remove_style_all(s_detail);
+    lv_obj_set_pos(s_detail, 0, 0);
+    lv_obj_set_size(s_detail, 800, 480);
+    lv_obj_set_style_bg_color(s_detail, lv_color_hex(0x000000), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_detail, LV_OPA_60, LV_PART_MAIN);
+    lv_obj_add_flag(s_detail, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(s_detail, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(s_detail, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(s_detail, detail_click_event, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *box = lv_obj_create(s_detail);
+    lv_obj_remove_style_all(box);
+    lv_obj_set_pos(box, 24, 20);
+    lv_obj_set_size(box, 752, 440);
+    lv_obj_set_style_bg_color(box, lv_color_hex(C_PANEL), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_border_color(box, lv_color_hex(C_LINE), LV_PART_MAIN);
+    lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
+    lv_obj_set_style_radius(box, 12, LV_PART_MAIN);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);   /* taps reach s_detail */
+
+    s_detail_date = make_text(box, "", 24, 18, 300, 34, &lv_font_dinish_semibold_28,
+                              C_TEXT, LV_TEXT_ALIGN_LEFT);
+    lv_obj_set_width(s_detail_date, LV_SIZE_CONTENT);
+    /* Weekday baseline on the date's (DINish 28 / BIZ UDGothic 16). */
+    s_detail_wday = make_text(box, "", 180, 28, 40, 20, &lv_font_jp_weekday_16, C_TEXT,
+                              LV_TEXT_ALIGN_LEFT);
+    make_text(box, "TAP A LEAN CARD FOR ITS TRACK   /   TAP ELSEWHERE TO CLOSE", 0, 408,
+              752, 22, &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_CENTER);
+
+    static const char *const speed_facts[CARD_FACTS] = {"GEAR", "RPM", "LEAN"};
+    static const char *const lean_facts[CARD_FACTS] = {"GEAR", "RPM", "SPEED"};
+    make_card(box, CARD_SPEED, 16, "MAX SPEED", C_SPEED, "km/h", speed_facts);
+    make_card(box, CARD_LEAN_L, 264, "MAX LEAN L", C_LEAN, "", lean_facts);
+    make_card(box, CARD_LEAN_R, 512, "MAX LEAN R", C_LEAN, "", lean_facts);
+    lv_obj_add_flag(s_detail, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void screen_loaded_event(lv_event_t *event)
 {
     (void)event;
     s_page = 0;
+    close_detail();
+    lv_obj_add_flag(s_track, LV_OBJ_FLAG_HIDDEN);
     close_confirm();
     refresh();
 }
@@ -553,6 +1053,10 @@ lv_obj_t *history_view_create(lv_obj_t *back_screen)
     lv_obj_remove_flag(catcher, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(catcher, gesture_event, LV_EVENT_GESTURE, NULL);
     lv_obj_add_event_cb(catcher, long_press_event, LV_EVENT_LONG_PRESSED, NULL);
+    lv_obj_add_event_cb(catcher, pressed_event, LV_EVENT_PRESSED, NULL);
+    lv_obj_add_event_cb(catcher, tap_event, LV_EVENT_SHORT_CLICKED, NULL);
+    create_detail(screen);
+    create_track_view(screen);
     create_confirm(screen);
 
     lv_obj_add_event_cb(screen, screen_loaded_event, LV_EVENT_SCREEN_LOADED, NULL);

@@ -6,6 +6,8 @@
 
 #include "waveshare_rgb_lcd_port.h"
 
+#include "freertos/semphr.h"
+
 static const char *TAG = "example";
 
 /*
@@ -18,6 +20,10 @@ static i2c_master_bus_handle_t s_i2c_bus;
 static i2c_master_dev_handle_t s_ch422g_system;   /* 0x24 */
 static i2c_master_dev_handle_t s_ch422g_output;   /* 0x38 */
 static i2c_master_dev_handle_t s_ch422g_input;    /* 0x26 */
+/* EXIO1 touch reset released, EXIO2 backlight on, EXIO3/EXIO4 (SD CS)
+   high, EXIO0/EXIO5 low. */
+static uint8_t s_exio_output = 0x1E;
+static SemaphoreHandle_t s_exio_mutex;
 
 static esp_err_t add_device(uint16_t addr, i2c_master_dev_handle_t *dev)
 {
@@ -46,6 +52,9 @@ static esp_err_t board_i2c_init(void)
         .glitch_ignore_cnt = 7,
         .flags.enable_internal_pullup = true,
     };
+    if (s_exio_mutex == NULL) {
+        s_exio_mutex = xSemaphoreCreateMutex();
+    }
     esp_err_t ret = i2c_new_master_bus(&bus_cfg, &s_i2c_bus);
     if (ret != ESP_OK) {
         s_i2c_bus = NULL;
@@ -67,6 +76,28 @@ esp_err_t waveshare_ch422g_write(uint8_t cmd_addr, uint8_t value, int timeout_ms
         return ESP_ERR_INVALID_ARG;
     }
     return i2c_master_transmit(dev, &value, 1, timeout_ms);
+}
+
+uint8_t waveshare_exio_output(void)
+{
+    return s_exio_output;
+}
+
+esp_err_t waveshare_exio_set_output(uint8_t value)
+{
+    s_exio_output = value;
+    return waveshare_ch422g_write(0x38, value, I2C_MASTER_TIMEOUT_MS);
+}
+
+bool waveshare_exio_lock(int timeout_ms)
+{
+    return s_exio_mutex != NULL &&
+           xSemaphoreTake(s_exio_mutex, pdMS_TO_TICKS(timeout_ms)) == pdTRUE;
+}
+
+void waveshare_exio_unlock(void)
+{
+    xSemaphoreGive(s_exio_mutex);
 }
 
 i2c_master_bus_handle_t waveshare_i2c_bus(void)
@@ -238,6 +269,6 @@ esp_err_t waveshare_rgb_lcd_backlight_on(void)
     ESP_ERROR_CHECK(waveshare_ch422g_write(0x24, 0x01, I2C_MASTER_TIMEOUT_MS));
 
     // Pull the backlight pin high to light the screen backlight
-    ESP_ERROR_CHECK(waveshare_ch422g_write(0x38, 0x1E, I2C_MASTER_TIMEOUT_MS));
+    ESP_ERROR_CHECK(waveshare_exio_set_output(s_exio_output));
     return ESP_OK;
 }

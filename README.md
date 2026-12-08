@@ -25,6 +25,7 @@ Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUか
 ## 画面
 
 画面は3枚。メイン画面から左右にスワイプして切り替える。
+メイン画面とリーン角画面で**上にスワイプするとスクリーンショット**をSDの `SHOTS/SSnnnnn.JPG` に保存する（800×480、JPEG 品質90）。iPhoneへはBLEで送れる（下記「スクリーンショットをiPhoneへ」）。RIDE HISTORYでは上スワイプがページ送りなので撮れない。
 
 ```
  [リーン角] ←右スワイプ─ [メイン] ─左スワイプ→ [RIDE HISTORY]
@@ -79,6 +80,11 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 - 記録が足りない値は `--`。平均速度は1分未満、平均リーン角は10秒未満のとき。
 - 一番下に今月の合計（距離・時間は合計、MAXは月の最大）。
 - 上下スワイプでページ送り、右スワイプでメインに戻る。
+- 行をタップすると詳細が出る（月の合計の行も可）。MAX SPEEDの時のギア・回転数・リーン角（+が右）と、左右それぞれ最大リーン角の時のギア・回転数・車速。2026-12-09より前の日は `--`。どこかをタップで閉じる。
+- 詳細でMAX LEAN L / Rのカードをタップすると、その最大リーン角の前後約10秒（計20秒、5 Hz）の走行ラインが出る。
+  - ジャイロのヨーレート（真の鉛直軸まわり）と車輪速から推測航法で描く。GPSは無いので地図ではなく「曲がり方の形」。進入方向を上にする。
+  - 線の色はその地点のリーン角（<10°灰、10°緑、20°黄、30°橙、40°以上赤）。白丸がSTART、縁取りの丸が最大角の地点。右下に縮尺。
+  - その日の最大角を更新するたびに取り直し、更新から10秒後に確定する。保存は新しい30日分（`history` パーティションの `tracks`）。月の行には無い。
 - 行を長押しすると削除の確認が出る。過去の日は削除、今日の行は今日の記録を0に戻す。
 - 距離が100 m未満（0.0 km）の日は記録しない。
 
@@ -92,7 +98,7 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 | [Adafruit MPU-6050 6 DoF Accel and Gyro Sensor（STEMMA QT / Qwiic）](https://www.adafruit.com/product/3886) | リーン角用のIMU |
 | [シリコーンゴム マルチコア シールドケーブル](https://ja.aliexpress.com/item/1005008002305022.html) | 車両との配線 |
 | [住友電装 090型 HM 防水 6極 カプラー](https://www.amazon.co.jp/dp/B071199NND) | 車両側との接続 |
-| microSD 64 GB | 走行履歴の書き出し用（予定） |
+| microSD 64 GB（FAT32） | 走行履歴のCSV書き出し |
 
 ### 接続
 
@@ -101,6 +107,7 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 | CAN TX / RX | GPIO15 / GPIO16 | 基板上のトランシーバー。TXは使わない |
 | I2C | GPIO8（SDA）/ GPIO9（SCL） | タッチ、CH422G、MPU-6050で共用 |
 | DI0ボタン | CH422G EXIO0 | DI0とGNDの間に無電圧接点のボタン |
+| microSD（SPI） | GPIO11（MOSI）/ GPIO12（SCK）/ GPIO13（MISO）、CSはCH422G EXIO4 | CSはマウント後ずっとLow（マウント前にCS Highで空クロックを送って同期）。MISOは内部プルアップ必須（無いとCRCエラー）。10 MHz。DI0の読み取りとはロックで排他 |
 
 - **DI0ボタン**：短押しで次の曲、0.7秒長押しで前の曲（BLE HID）。リーン角画面を開いている間の短押しは最大角のリセットになる。
 - **電源**：バイクのUSB電源から取る。MacのUSBだけで動かすと画面が上下にずれることがあった。
@@ -124,8 +131,12 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 | NVS `imu` / `cal` | IMUの校正 | 校正した時 |
 | NVS `diag` | 異常リセットの回数と最後の原因 | 起動時 |
 | `coredump` パーティション | クラッシュ時のコアダンプ | クラッシュ時 |
+| microSD `SHOTS/` | スクリーンショット | 上スワイプ時 |
+| microSD `RIDES.CSV` | 過去の日の履歴（CSV、新しい日が先頭）。`history` パーティションの写し | 起動時と、日の記録・削除のたびに全体を書き直す |
 
 保存形式を変えても、古い形式のデータはそのまま読み込める。
+
+`RIDES.CSV` の列：`date, weekday, distance_km, ride_time_min, avg_speed_kmh, max_speed_kmh, avg_lean_l_deg, avg_lean_r_deg, max_lean_l_deg, max_lean_r_deg`、続けて最高速度の時の `gear, rpm, lean_deg`、最大リーン角L・Rの時の `gear, rpm, kmh`。画面で `--` になる値は空欄。今日の分は日付が変わって履歴に入った時に加わる。カードはフォーマットしない（FAT32で用意する）。
 
 ## ソース構成
 
@@ -143,7 +154,11 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 | `main/fuel_gauge.c` | 仮想燃料計 |
 | `main/ble_time.c` | BLE接続管理、CTSで時刻合わせ |
 | `main/ble_ams.c` / `ble_ancs.c` / `ble_hid.c` | 曲名、通知、曲送り |
+| `main/ble_shot.c` | スクリーンショットのBLE転送（GATTサーバー） |
+| `docs/shots.html` | 転送を受け取るWebページ（Bluefyで開く） |
 | `main/di_button.c` | DI0ボタン |
+| `main/sd_card.c` | microSDのマウント、履歴のCSV書き出し、スクリーンショット保存 |
+| `main/fw_update.c` | SDカードからのファームウェア更新、更新後の確定 |
 | `main/sys_diag.c` | リセット原因、スタック・ヒープ残量のログ |
 | `components/waveshare_rgb_lcd_port.c` | LCD・タッチ・I2Cの初期化 |
 
@@ -196,13 +211,34 @@ idf.py -p /dev/cu.usbmodem1101 flash
 |---|---|---|
 | nvs | nvs | 24 KB |
 | phy_init | phy | 4 KB |
-| factory | app | 4 MB |
+| ota_0 | app | 4 MB（旧factoryと同じ位置） |
 | coredump | coredump | 128 KB |
 | history | nvs | 64 KB |
+| otadata | ota | 8 KB |
+| ota_1 | app | 4 MB |
+
+nvs・coredump・historyの位置は以前と同じなので、テーブルを変えても保存データは残る。
+
+## スクリーンショットをiPhoneへ
+
+iPhoneのSafariはWeb Bluetoothに非対応なので、Web Bluetooth対応ブラウザ **Bluefy** で `docs/shots.html` を開く。
+
+1. ダッシュボードとiPhoneがつながった状態で、Bluefyでページを開いて「接続」を押し、`SVARTPILEN-701` を選ぶ。
+2. 一覧から「開く」で受信し、「写真に保存 / 共有」（または画像の長押し）で写真に保存する。
+
+- ダッシュボードはiPhoneとつながっている間も、名前だけの接続不可アドバタイズ（300 ms）を続ける。Bluefyはそれを見つけ、既存のBLEリンクでGATTを使う。
+- サービス `5a1e0001-7b3c-4c8e-9d2f-6a1b2c3d4e5f`：LIST（読み出し、ファイル一覧）、CTRL（書き込み `GET SSnnnnn.JPG`）、DATA（通知、`[offset u32][データ]`、`0xFFFFFFFF`+サイズで開始、`0xFFFFFFFE`でエラー）。読み出しのみで、カードへの書き込みや削除はしない。
+
+## SDカードからのファームウェア更新
+
+1. `idf.py build` でできる `build/lvgl_v9_demo.bin` を、SDカードの直下に `UPDATE.BIN` という名前でコピーする。
+2. カードを挿して電源を入れる。起動時に `FIRMWARE UPDATE nn %` と出て、もう一方のOTA領域に書き込み、再起動する。
+3. 書き込んだファイルは `UPDATED.BIN` に名前が変わる（同じファイルで繰り返さない）。別のプロジェクトのファイルや壊れたファイルは `UPDATE.BAD` になる。動いているものと同じファームウェアなら書き込まずに `UPDATED.BIN` にする。
+
+新しいファームウェアは起動後20秒動いた時点で確定する。それより前にリセットやクラッシュが起きると、ブートローダーが前のファームウェアに戻す（`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE`）。
 
 ## 未対応・今後の予定
 
-- microSDが届いたら、走行履歴をCSVでSDに書き出す（既存の日も移す）。
 - リーン角の値を実走で確かめる。
 - Googleマップのナビ通知（ANCS）の確認。
 - ウインカーはCANに出ていないので表示しない。

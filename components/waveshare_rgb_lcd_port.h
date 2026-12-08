@@ -92,6 +92,18 @@ esp_err_t waveshare_rgb_lcd_backlight_on(void);
 esp_err_t waveshare_ch422g_write(uint8_t cmd_addr, uint8_t value, int timeout_ms);
 esp_err_t waveshare_ch422g_read_input(uint8_t *value, int timeout_ms);
 
+/* EXIO output latch, shared by everyone who writes it (backlight EXIO2,
+   touch reset EXIO1, SD card CS EXIO4). waveshare_exio_set_output()
+   stores and writes it; DI reads switch the bank to input and restore it.
+   Hold waveshare_exio_lock() around SD card access and around a DI read so
+   the CS line never goes high (input + pull-up) in the middle of an SPI
+   transfer. */
+#define WAVESHARE_EXIO_SD_CS 0x10   /* EXIO4, active low */
+uint8_t waveshare_exio_output(void);
+esp_err_t waveshare_exio_set_output(uint8_t value);
+bool waveshare_exio_lock(int timeout_ms);
+void waveshare_exio_unlock(void);
+
 /* Shared board I2C bus (GPIO8/9, also the external I2C connector), or NULL
    before waveshare_esp32_s3_rgb_lcd_init(). Add external devices to it. */
 i2c_master_bus_handle_t waveshare_i2c_bus(void);

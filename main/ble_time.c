@@ -2,6 +2,7 @@
 #include "ble_ams.h"
 #include "ble_ancs.h"
 #include "ble_hid.h"
+#include "ble_shot.h"
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -42,8 +43,47 @@ static uint8_t s_time_properties;
 
 static bool s_adv_fast;
 
+/* GATT database version: bump when services are added or changed. iOS
+   caches a bonded accessory's services; on a new version the dashboard
+   sends Service Changed once so the iPhone discovers them again. */
+#define GATT_DB_VERSION      2         /* 2: screenshot transfer (ble_shot.c) */
+#define GATT_NVS_NAMESPACE   "ble_app"
+#define GATT_NVS_KEY         "gatt_v"
+static bool s_gatt_changed_pending;
+
+/* Value handle of Service Changed (0x1801 / 0x2A05), 0 = none. */
+static uint16_t service_changed_handle(void)
+{
+    uint16_t handle = 0;
+    ble_gatts_find_chr(BLE_UUID16_DECLARE(0x1801), BLE_UUID16_DECLARE(0x2A05), NULL,
+                       &handle);
+    return handle;
+}
+
+static uint8_t stored_gatt_version(void)
+{
+    uint8_t version = 0;
+    nvs_handle_t handle;
+    if (nvs_open(GATT_NVS_NAMESPACE, NVS_READONLY, &handle) == ESP_OK) {
+        nvs_get_u8(handle, GATT_NVS_KEY, &version);
+        nvs_close(handle);
+    }
+    return version;
+}
+
+static void store_gatt_version(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open(GATT_NVS_NAMESPACE, NVS_READWRITE, &handle) == ESP_OK) {
+        nvs_set_u8(handle, GATT_NVS_KEY, GATT_DB_VERSION);
+        nvs_commit(handle);
+        nvs_close(handle);
+    }
+}
+
 static void start_advertising(void);
 static void start_advertising_mode(bool fast);
+static void start_connected_advertising(void);
 static int gap_event(struct ble_gap_event *event, void *arg);
 
 bool ble_time_is_synced(void)
@@ -293,6 +333,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             return 0;
         }
         ESP_LOGI(TAG, "Connected: conn_handle=%u", event->connect.conn_handle);
+        /* Keep being visible (not connectable) so a Web Bluetooth page on
+           the connected iPhone can find us (ble_shot.c). */
+        start_connected_advertising();
         /* CTS on iOS needs an encrypted link. This pairs on first connect
            and re-encrypts with the stored bond afterwards. */
         {
@@ -331,6 +374,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             return 0;
         }
         ESP_LOGI(TAG, "Link encrypted; discovering CTS");
+        if (stored_gatt_version() != GATT_DB_VERSION) {
+            /* Saved once the iPhone confirms (NOTIFY_TX below). */
+            ESP_LOGI(TAG, "GATT database changed: sending Service Changed");
+            s_gatt_changed_pending = true;
+            ble_svc_gatt_changed(0x0001, 0xFFFF);
+        }
         ble_hid_on_encrypted(event->enc_change.conn_handle);
         start_cts_discovery(event->enc_change.conn_handle);
         return 0;
@@ -345,6 +394,20 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         ble_ams_on_notify(event->notify_rx.attr_handle, event->notify_rx.om);
         ble_ancs_on_notify(event->notify_rx.conn_handle, event->notify_rx.attr_handle,
                            event->notify_rx.om);
+        return 0;
+
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        if (s_gatt_changed_pending && event->notify_tx.indication &&
+            event->notify_tx.attr_handle == service_changed_handle()) {
+            if (event->notify_tx.status == BLE_HS_EDONE) {
+                s_gatt_changed_pending = false;
+                store_gatt_version();
+                ESP_LOGI(TAG, "Service Changed confirmed by the iPhone");
+            } else if (event->notify_tx.status != 0) {
+                ESP_LOGW(TAG, "Service Changed not confirmed: status=%d",
+                         event->notify_tx.status);
+            }
+        }
         return 0;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
@@ -390,6 +453,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
 static void start_advertising_mode(bool fast)
 {
+    ble_gap_adv_stop();   /* the connected-mode advertising, if running */
+
     /* Advertising data: flags, HID service UUID, HID appearance and CTS
        service solicitation. */
     struct ble_hs_adv_fields fields;
@@ -442,6 +507,43 @@ static void start_advertising_mode(bool fast)
     }
     s_adv_fast = fast;
     ESP_LOGI(TAG, "Advertising as \"%s\" (%s)", name, fast ? "fast 20 ms" : "152.5 ms");
+}
+
+/* While connected: non-connectable advertising with the name, every
+   300 ms, so the iPhone's Bluefy browser lists the dashboard (Web
+   Bluetooth then uses the existing link). */
+#define ADV_CONNECTED_ITVL 480   /* 300 ms */
+
+static void start_connected_advertising(void)
+{
+    ble_gap_adv_stop();
+    struct ble_hs_adv_fields fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    const char *name = ble_svc_gap_device_name();
+    fields.name = (const uint8_t *)name;
+    fields.name_len = (uint8_t)strlen(name);
+    fields.name_is_complete = 1;
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc == 0) {
+        struct ble_hs_adv_fields rsp;
+        memset(&rsp, 0, sizeof(rsp));
+        ble_gap_adv_rsp_set_fields(&rsp);
+        struct ble_gap_adv_params params;
+        memset(&params, 0, sizeof(params));
+        params.conn_mode = BLE_GAP_CONN_MODE_NON;
+        params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+        params.itvl_min = ADV_CONNECTED_ITVL;
+        params.itvl_max = ADV_CONNECTED_ITVL;
+        rc = ble_gap_adv_start(s_own_addr_type, NULL, BLE_HS_FOREVER, &params,
+                               gap_event, NULL);
+    }
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "Connected-mode advertising failed: rc=%d", rc);
+        return;
+    }
+    s_adv_fast = false;
+    ESP_LOGI(TAG, "Advertising while connected (non-connectable, 300 ms)");
 }
 
 /* After boot or disconnect: fast first, then slow (see ADV_COMPLETE). */
@@ -531,6 +633,11 @@ esp_err_t ble_time_start(void)
     if (rc != 0) {
         ESP_LOGE(TAG, "ble_hid_register failed: rc=%d", rc);
         return ESP_FAIL;
+    }
+    /* Screenshot transfer for the Bluefy page (read only). */
+    rc = ble_shot_register();
+    if (rc != 0) {
+        ESP_LOGW(TAG, "ble_shot_register failed: rc=%d", rc);
     }
 
     ble_store_config_init();

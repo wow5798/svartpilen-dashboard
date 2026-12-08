@@ -24,15 +24,15 @@ static const char *TAG = "di_button";
  * output, with the output latch rewritten (well under 1 ms). Per the board
  * schematic, DISP and SD_CS have pull-ups, so they hold during that window;
  * the touch reset line keeps its level over such a short time.
+ * SD card access holds the EXIO lock, so a read never lands inside an SPI
+ * transfer (the CS line would rise for that moment); the sample is then
+ * skipped.
  */
 #define CH422G_ADDR_SYSTEM     0x24
 #define CH422G_ADDR_OUTPUT     0x38
 #define CH422G_ADDR_INPUT      0x26
 #define CH422G_SYSTEM_OUTPUT   0x01
 #define CH422G_SYSTEM_INPUT    0x00
-/* Same value waveshare_rgb_lcd_backlight_on() writes: EXIO1 touch reset
-   released, EXIO2 backlight on, EXIO3/EXIO4 high, EXIO0/EXIO5 low. */
-#define CH422G_OUTPUT_STATE    0x1E
 #define DI0_BIT                0x01   /* EXIO0 */
 
 #define SAMPLE_PERIOD_MS       20
@@ -47,21 +47,27 @@ static esp_err_t ch422g_write(uint8_t addr, uint8_t value)
     return waveshare_ch422g_write(addr, value, I2C_TIMEOUT_MS);
 }
 
-/* Returns true and the raw EXIO0-7 levels on success. Always restores the
-   outputs, even after a failed read. */
-static bool read_exio(uint8_t *levels)
+typedef enum { EXIO_READ_OK, EXIO_READ_FAILED, EXIO_READ_BUSY } exio_read_t;
+
+/* Reads the raw EXIO0-7 levels. Always restores the outputs, even after a
+   failed read. BUSY: the SD card holds the EXIO lock, sample skipped. */
+static exio_read_t read_exio(uint8_t *levels)
 {
+    if (!waveshare_exio_lock(SAMPLE_PERIOD_MS)) {
+        return EXIO_READ_BUSY;
+    }
     esp_err_t err = ch422g_write(CH422G_ADDR_SYSTEM, CH422G_SYSTEM_INPUT);
     if (err == ESP_OK) {
         err = waveshare_ch422g_read_input(levels, I2C_TIMEOUT_MS);
     }
     const esp_err_t restore1 = ch422g_write(CH422G_ADDR_SYSTEM, CH422G_SYSTEM_OUTPUT);
-    const esp_err_t restore2 = ch422g_write(CH422G_ADDR_OUTPUT, CH422G_OUTPUT_STATE);
+    const esp_err_t restore2 = ch422g_write(CH422G_ADDR_OUTPUT, waveshare_exio_output());
+    waveshare_exio_unlock();
     if (restore1 != ESP_OK || restore2 != ESP_OK) {
         ESP_LOGW(TAG, "CH422G output restore failed: %s / %s",
                  esp_err_to_name(restore1), esp_err_to_name(restore2));
     }
-    return err == ESP_OK;
+    return err == ESP_OK ? EXIO_READ_OK : EXIO_READ_FAILED;
 }
 
 static void di_button_task(void *argument)
@@ -79,7 +85,11 @@ static void di_button_task(void *argument)
         vTaskDelay(pdMS_TO_TICKS(SAMPLE_PERIOD_MS));
 
         uint8_t levels = 0xFF;
-        if (!read_exio(&levels)) {
+        const exio_read_t read = read_exio(&levels);
+        if (read == EXIO_READ_BUSY) {
+            continue;
+        }
+        if (read != EXIO_READ_OK) {
             if ((errors++ % 250) == 0) {   /* at most every ~5 s */
                 ESP_LOGW(TAG, "CH422G read failed");
             }

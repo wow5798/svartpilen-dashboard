@@ -80,8 +80,135 @@ static int s_hold_pos;
 static int s_hold_run;   /* consecutive valid samples at >= PEAK_MIN_KMH */
 /* Largest held angles since the last imu_lean_take_held_peaks() (ride
    history), under s_lock. */
-static float s_taken_left;
-static float s_taken_right;
+static imu_held_peak_t s_taken_left;
+static imu_held_peak_t s_taken_right;
+
+/* ---- Track around a peak (IMU task, except the ready copies). ---- */
+#define TRACK_DECIMATE   (1000 / IMU_PERIOD_MS / RIDE_TRACK_HZ)   /* samples per point */
+#define TRACK_PRE        (RIDE_TRACK_POINTS / 2)
+
+typedef struct {
+    float heading;   /* deg, integrated yaw (+ = left) */
+    float kmh;
+    float lean;
+} track_point_t;
+
+static track_point_t s_ring[TRACK_PRE];   /* the last TRACK_PRE points */
+static int s_ring_pos;
+static int s_ring_count;
+static int s_decimate;
+static float s_heading;                  /* deg, since boot */
+static float s_last_held[2];             /* from set_view: [0] left, [1] right */
+
+typedef struct {
+    bool active;
+    float deg;
+    int count;                           /* points filled */
+    track_point_t pts[RIDE_TRACK_POINTS];
+} capture_t;
+static capture_t s_capture[2];
+static volatile float s_track_floor[2];
+
+/* Ready tracks, under s_lock. */
+static ride_track_t s_ready_track[2];
+static float s_ready_deg[2];
+static bool s_ready[2];
+
+void imu_lean_set_track_floor(float left_deg, float right_deg)
+{
+    s_track_floor[0] = left_deg;
+    s_track_floor[1] = right_deg;
+}
+
+bool imu_lean_take_track(int side, ride_track_t *track, float *peak_deg)
+{
+    bool ok = false;
+    portENTER_CRITICAL(&s_lock);
+    if (s_ready[side]) {
+        *track = s_ready_track[side];
+        *peak_deg = s_ready_deg[side];
+        s_ready[side] = false;
+        ok = true;
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return ok;
+}
+
+static void finish_capture(int side)
+{
+    capture_t *c = &s_capture[side];
+    ride_track_t track = {.valid = 1, .peak_index = TRACK_PRE};
+    const float h0 = c->pts[0].heading;
+    for (int i = 0; i < RIDE_TRACK_POINTS; i++) {
+        const track_point_t *p = &c->pts[i];
+        track.heading[i] = (uint8_t)(lroundf((p->heading - h0) * 256.0f / 360.0f) & 0xFF);
+        track.kmh[i] = (uint8_t)(p->kmh < 0.0f ? 0 : p->kmh > 255.0f ? 255 : lroundf(p->kmh));
+        track.lean[i] = (int8_t)(p->lean > 90.0f ? 90 : p->lean < -90.0f ? -90
+                                                     : lroundf(p->lean));
+    }
+    portENTER_CRITICAL(&s_lock);
+    s_ready_track[side] = track;
+    s_ready_deg[side] = c->deg;
+    s_ready[side] = true;
+    portEXIT_CRITICAL(&s_lock);
+    c->active = false;
+}
+
+/* Every sample: integrates the heading; every TRACK_DECIMATE samples adds
+   a point to the ring and to running captures. A held peak above the
+   floor (and above a running capture's) restarts that side's capture
+   around it. */
+static void track_update(float yaw_dps, float dt, float kmh, float lean)
+{
+    s_heading += yaw_dps * dt;
+
+    for (int side = 0; side < 2; side++) {
+        const float held = s_last_held[side];
+        capture_t *c = &s_capture[side];
+        if (held > 0.0f && held > s_track_floor[side] &&
+            (!c->active || held > c->deg)) {
+            /* Pre-peak part: the ring, oldest first; padded with the
+               oldest point (no movement) right after boot. */
+            c->active = true;
+            c->deg = held;
+            c->count = TRACK_PRE;
+            for (int i = 0; i < TRACK_PRE; i++) {
+                const int have = s_ring_count;
+                const int from = i - (TRACK_PRE - have);
+                track_point_t p;
+                if (have == 0) {
+                    p = (track_point_t){s_heading, 0.0f, lean};
+                } else if (from < 0) {
+                    p = s_ring[(s_ring_pos - have + TRACK_PRE) % TRACK_PRE];
+                    p.kmh = 0.0f;
+                } else {
+                    p = s_ring[(s_ring_pos - have + from + TRACK_PRE) % TRACK_PRE];
+                }
+                c->pts[i] = p;
+            }
+        }
+    }
+
+    if (++s_decimate < TRACK_DECIMATE) {
+        return;
+    }
+    s_decimate = 0;
+    const track_point_t point = {s_heading, kmh, lean};
+    s_ring[s_ring_pos] = point;
+    s_ring_pos = (s_ring_pos + 1) % TRACK_PRE;
+    if (s_ring_count < TRACK_PRE) {
+        s_ring_count++;
+    }
+    for (int side = 0; side < 2; side++) {
+        capture_t *c = &s_capture[side];
+        if (c->active) {
+            c->pts[c->count++] = point;
+            if (c->count >= RIDE_TRACK_POINTS) {
+                finish_capture(side);
+            }
+        }
+    }
+}
 
 /* Held angles after adding deg; 0 until 0.2 s of riding samples. */
 static void hold_update(bool riding, float deg, float *left, float *right)
@@ -135,6 +262,8 @@ static void set_view(bool valid, float deg, const char *message)
     float held_left;
     float held_right;
     hold_update(valid && s_sample_kmh >= PEAK_MIN_KMH, deg, &held_left, &held_right);
+    s_last_held[0] = held_left;
+    s_last_held[1] = held_right;
     portENTER_CRITICAL(&s_lock);
     s_view.valid = valid;
     s_view.lean_deg = deg;
@@ -150,8 +279,12 @@ static void set_view(bool valid, float deg, const char *message)
         s_view.peak_left_rpm = s_sample_rpm;
         s_view.peak_left_gear = s_sample_gear;
     }
-    s_taken_left = fmaxf(s_taken_left, held_left);
-    s_taken_right = fmaxf(s_taken_right, held_right);
+    if (held_left > s_taken_left.deg) {
+        s_taken_left = (imu_held_peak_t){held_left, s_sample_kmh, s_sample_rpm, s_sample_gear};
+    }
+    if (held_right > s_taken_right.deg) {
+        s_taken_right = (imu_held_peak_t){held_right, s_sample_kmh, s_sample_rpm, s_sample_gear};
+    }
     s_view.calibrated = s_calibrated;
     if (message != NULL) {
         s_view.message = message;
@@ -166,13 +299,13 @@ void imu_lean_get(imu_lean_view_t *view)
     portEXIT_CRITICAL(&s_lock);
 }
 
-void imu_lean_take_held_peaks(float *left, float *right)
+void imu_lean_take_held_peaks(imu_held_peak_t *left, imu_held_peak_t *right)
 {
     portENTER_CRITICAL(&s_lock);
     *left = s_taken_left;
     *right = s_taken_right;
-    s_taken_left = 0.0f;
-    s_taken_right = 0.0f;
+    s_taken_left = (imu_held_peak_t){0};
+    s_taken_right = (imu_held_peak_t){0};
     portEXIT_CRITICAL(&s_lock);
 }
 
@@ -452,6 +585,11 @@ static void imu_task(void *argument)
         s_sample_kmh = have_speed ? (float)speed_kmh : -1.0f;
         current_rpm_gear(&s_sample_rpm, &s_sample_gear);
         set_view(true, lean, "");
+
+        /* Path for the peak tracks: yaw about the true vertical. */
+        const float lr_now = lean / DEG;
+        track_update(g_l * sinf(lr_now) + g_u * cosf(lr_now), dt,
+                     have_speed ? (float)speed_kmh : 0.0f, lean);
 
         const TickType_t now = xTaskGetTickCount();
         if ((now - last_log) >= pdMS_TO_TICKS(1000)) {

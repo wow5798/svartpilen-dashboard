@@ -40,10 +40,11 @@ static const char *TAG = "trip";
 #define STOP_SAVE_DELAY_MS    5000U   /* save after this long stopped */
 #define SAVE_MIN_DELTA_RIDE_S 60.0    /* periodic save only after this much */
 #define RPM_RUNNING_HOLD_MS   500U    /* engine running: non-zero RPM this recent */
+#define GEAR_FRESH_MS         300U    /* 0x129 this recent (as the GEAR display) */
 
 #define NVS_NAMESPACE         "trip"
 #define NVS_KEY               "state"
-#define STATE_VERSION         5
+#define STATE_VERSION         6
 
 typedef struct {
     uint16_t version;
@@ -73,14 +74,22 @@ typedef struct {
     float day_lean_r_s;
     float unsynced_lean_r_deg_s;
     float unsynced_lean_r_s;
+    ride_moment_t day_at_max_kmh;       /* v6: the bike at each record */
+    ride_moment_t day_at_peak_left;
+    ride_moment_t day_at_peak_right;
+    ride_moment_t unsynced_at_max_kmh;
+    ride_moment_t unsynced_at_peak_left;
+    ride_moment_t unsynced_at_peak_right;
 } trip_state_t;
-_Static_assert(sizeof(trip_state_t) == 104, "trip_state_t v5 layout");
+_Static_assert(sizeof(ride_moment_t) == 12, "ride_moment_t layout");
+_Static_assert(sizeof(trip_state_t) == 176, "trip_state_t v6 layout");
 
 /* Version 1 (distance only) is still loaded, with riding time 0. */
 #define STATE_V1_SIZE         16
 #define STATE_V2_SIZE         24
 #define STATE_V3_SIZE         32
 #define STATE_V4_SIZE         88      /* one lean average for both sides */
+#define STATE_V5_SIZE         104     /* before the record moments */
 #define MOVING_KMH            3.0     /* moving time counts at or above this */
 #define RIDING_KMH            1.0     /* riding time counts at or above this */
 #define LEAN_MIN_KMH          10.0    /* lean counts at or above this speed */
@@ -99,6 +108,9 @@ typedef struct {
     double fast_m;     /* distance at >= FAST_KMH */
     double fast_s;     /* time at >= FAST_KMH */
     float max_kmh;     /* top speed (smoothed) */
+    ride_moment_t at_max_kmh;     /* the bike at each record */
+    ride_moment_t at_peak_left;
+    ride_moment_t at_peak_right;
 } extra_acc_t;
 
 /* Owned by the trip task only (written before the task starts, then only
@@ -121,16 +133,41 @@ static void extra_merge(extra_acc_t *into, const extra_acc_t *from)
     into->l_s += from->l_s;
     into->r_deg_s += from->r_deg_s;
     into->r_s += from->r_s;
-    into->peak_left = fmaxf(into->peak_left, from->peak_left);
-    into->peak_right = fmaxf(into->peak_right, from->peak_right);
+    if (from->peak_left > into->peak_left) {
+        into->peak_left = from->peak_left;
+        into->at_peak_left = from->at_peak_left;
+    }
+    if (from->peak_right > into->peak_right) {
+        into->peak_right = from->peak_right;
+        into->at_peak_right = from->at_peak_right;
+    }
     into->fast_m += from->fast_m;
     into->fast_s += from->fast_s;
-    into->max_kmh = fmaxf(into->max_kmh, from->max_kmh);
+    if (from->max_kmh > into->max_kmh) {
+        into->max_kmh = from->max_kmh;
+        into->at_max_kmh = from->at_max_kmh;
+    }
 }
+
+/* Tracks around the largest leans (see ride_track_t), per bucket; the
+   trip task owns them. Saved in their own key, only when they change. */
+#define NVS_KEY_TRACKS "tracks"
+static ride_tracks_t s_day_tracks;
+static ride_tracks_t s_unsynced_tracks;
+static ride_tracks_t s_pub_tracks;   /* the larger of each, under s_mux */
 
 /* Published copy for the UI. Only plain copies happen under s_mux. */
 static trip_odometer_view_t s_view;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* The record moment of whichever bucket holds the larger value. */
+static ride_moment_t pick_moment(float day_value, const ride_moment_t *day,
+                                 float unsynced_value, const ride_moment_t *unsynced)
+{
+    return unsynced_value > day_value ? *unsynced : *day;
+}
+
+static void publish_tracks(void);
 
 static void publish_view(void)
 {
@@ -150,6 +187,14 @@ static void publish_view(void)
         .fast_m = (uint32_t)(s_day_extra.fast_m + s_unsynced_extra.fast_m),
         .fast_s = (uint32_t)(s_day_extra.fast_s + s_unsynced_extra.fast_s),
         .max_kmh = fmaxf(s_day_extra.max_kmh, s_unsynced_extra.max_kmh),
+        .at_max_kmh = pick_moment(s_day_extra.max_kmh, &s_day_extra.at_max_kmh,
+                                  s_unsynced_extra.max_kmh, &s_unsynced_extra.at_max_kmh),
+        .at_peak_left = pick_moment(s_day_extra.peak_left, &s_day_extra.at_peak_left,
+                                    s_unsynced_extra.peak_left,
+                                    &s_unsynced_extra.at_peak_left),
+        .at_peak_right = pick_moment(s_day_extra.peak_right, &s_day_extra.at_peak_right,
+                                     s_unsynced_extra.peak_right,
+                                     &s_unsynced_extra.at_peak_right),
     };
     portENTER_CRITICAL(&s_mux);
     s_view = view;
@@ -183,7 +228,8 @@ static void load_state(void)
     const esp_err_t err = nvs_get_blob(handle, NVS_KEY, &state, &size);
     nvs_close(handle);
 
-    const bool v5 = size == sizeof(state) && state.version == STATE_VERSION;
+    const bool v6 = size == sizeof(state) && state.version == STATE_VERSION;
+    const bool v5 = (size == STATE_V5_SIZE && state.version == 5) || v6;
     const bool v4 = size == STATE_V4_SIZE && state.version == 4;
     const bool v3 = size == STATE_V3_SIZE && state.version == 3;
     const bool v2 = size == STATE_V2_SIZE && state.version == 2;
@@ -215,6 +261,10 @@ static void load_state(void)
         .fast_m = state.day_fast_m,
         .fast_s = state.day_fast_s,
         .max_kmh = state.day_max_kmh,
+        /* Before v6: zeros, valid = false. */
+        .at_max_kmh = state.day_at_max_kmh,
+        .at_peak_left = state.day_at_peak_left,
+        .at_peak_right = state.day_at_peak_right,
     };
     s_unsynced_extra = (extra_acc_t){
         .l_deg_s = v5 ? state.unsynced_lean_deg_s : 0.0,
@@ -226,6 +276,9 @@ static void load_state(void)
         .fast_m = state.unsynced_fast_m,
         .fast_s = state.unsynced_fast_s,
         .max_kmh = state.unsynced_max_kmh,
+        .at_max_kmh = state.unsynced_at_max_kmh,
+        .at_peak_left = state.unsynced_at_peak_left,
+        .at_peak_right = state.unsynced_at_peak_right,
     };
     ESP_LOGI(TAG, "Restored (v%u): date=%" PRIu32 " day=%" PRIu32 " m/%" PRIu32
              " s unsynced=%" PRIu32 " m/%" PRIu32 " s",
@@ -264,6 +317,12 @@ static bool save_state(void)
         .unsynced_fast_m = (float)s_unsynced_extra.fast_m,
         .unsynced_fast_s = (float)s_unsynced_extra.fast_s,
         .unsynced_max_kmh = s_unsynced_extra.max_kmh,
+        .day_at_max_kmh = s_day_extra.at_max_kmh,
+        .day_at_peak_left = s_day_extra.at_peak_left,
+        .day_at_peak_right = s_day_extra.at_peak_right,
+        .unsynced_at_max_kmh = s_unsynced_extra.at_max_kmh,
+        .unsynced_at_peak_left = s_unsynced_extra.at_peak_left,
+        .unsynced_at_peak_right = s_unsynced_extra.at_peak_right,
     };
 
     nvs_handle_t handle;
@@ -284,6 +343,79 @@ static bool save_state(void)
              state.date, state.day_m, state.day_ride_s,
              state.unsynced_m, state.unsynced_ride_s);
     return true;
+}
+
+typedef struct {
+    ride_tracks_t day;
+    ride_tracks_t unsynced;
+} saved_tracks_t;
+
+static void publish_tracks(void)
+{
+    ride_tracks_t pub;
+    pub.left = s_unsynced_extra.peak_left > s_day_extra.peak_left ? s_unsynced_tracks.left
+                                                                   : s_day_tracks.left;
+    pub.right = s_unsynced_extra.peak_right > s_day_extra.peak_right ? s_unsynced_tracks.right
+                                                                      : s_day_tracks.right;
+    portENTER_CRITICAL(&s_mux);
+    s_pub_tracks = pub;
+    portEXIT_CRITICAL(&s_mux);
+}
+
+static void save_tracks(void)
+{
+    static saved_tracks_t saved;   /* 1.2 KB: off the task stack */
+    saved.day = s_day_tracks;
+    saved.unsynced = s_unsynced_tracks;
+    nvs_handle_t handle;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
+    if (err == ESP_OK) {
+        err = nvs_set_blob(handle, NVS_KEY_TRACKS, &saved, sizeof(saved));
+        if (err == ESP_OK) {
+            err = nvs_commit(handle);
+        }
+        nvs_close(handle);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "Saving tracks failed: %s", esp_err_to_name(err));
+    }
+    publish_tracks();
+}
+
+static void load_tracks(void)
+{
+    static saved_tracks_t saved;
+    nvs_handle_t handle;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle) != ESP_OK) {
+        return;
+    }
+    size_t size = sizeof(saved);
+    if (nvs_get_blob(handle, NVS_KEY_TRACKS, &saved, &size) == ESP_OK &&
+        size == sizeof(saved)) {
+        s_day_tracks = saved.day;
+        s_unsynced_tracks = saved.unsynced;
+    }
+    nvs_close(handle);
+    publish_tracks();
+}
+
+/* Unsynced bucket into the day (date matched): each side keeps the track
+   of the larger peak. Before extra_merge. */
+static void merge_tracks(void)
+{
+    if (s_unsynced_extra.peak_left > s_day_extra.peak_left) {
+        s_day_tracks.left = s_unsynced_tracks.left;
+    }
+    if (s_unsynced_extra.peak_right > s_day_extra.peak_right) {
+        s_day_tracks.right = s_unsynced_tracks.right;
+    }
+}
+
+void trip_odometer_get_tracks(ride_tracks_t *tracks)
+{
+    portENTER_CRITICAL(&s_mux);
+    *tracks = s_pub_tracks;
+    portEXIT_CRITICAL(&s_mux);
 }
 
 /* Returns km/h, or 0 when the speed is stale, invalid or not calibrated. */
@@ -348,8 +480,50 @@ static void record_day(void)
         .fast_m = (uint32_t)s_day_extra.fast_m,
         .fast_s = (uint32_t)s_day_extra.fast_s,
         .max_kmh = s_day_extra.max_kmh,
+        .at_max_kmh = s_day_extra.at_max_kmh,
+        .at_peak_left = s_day_extra.at_peak_left,
+        .at_peak_right = s_day_extra.at_peak_right,
     };
     ride_history_record(&day);
+    if (day.meters >= RIDE_HISTORY_MIN_M) {
+        ride_history_record_tracks(s_date, &s_day_tracks);
+    }
+}
+
+static ride_moment_t held_moment(const imu_held_peak_t *peak, float lean)
+{
+    return (ride_moment_t){
+        .valid = true,
+        .gear = peak->gear,
+        .rpm = peak->rpm,
+        .kmh = peak->kmh,
+        .lean = lean,
+    };
+}
+
+/* The bike now (for the top speed): RPM and gear as the main screen
+   shows them, and the lean angle. */
+static ride_moment_t moment_now(float kmh)
+{
+    ride_moment_t m = {.valid = true, .gear = -1, .kmh = kmh, .lean = NAN};
+    can_bus_snapshot_t data;
+    const uint32_t now = esp_log_timestamp();
+    if (can_bus_get_snapshot(&data)) {
+        if (data.seen_rpm_nonzero &&
+            (uint32_t)(now - data.last_rpm_nonzero_ms) <= RPM_RUNNING_HOLD_MS) {
+            m.rpm = data.rpm_120;
+        }
+        if (data.seen_129 && (uint32_t)(now - data.last_rx_129_ms) <= GEAR_FRESH_MS &&
+            data.gear_129 <= 6) {
+            m.gear = (int8_t)data.gear_129;
+        }
+    }
+    imu_lean_view_t imu;
+    imu_lean_get(&imu);
+    if (imu.valid) {
+        m.lean = imu.lean_deg;
+    }
+    return m;
 }
 
 /* Lean while riding at >= LEAN_MIN_KMH: peaks, and the time and |angle|
@@ -359,9 +533,35 @@ static void add_lean(double kmh, double dt_s)
 {
     /* Peaks: only angles held for 0.2 s at >= 10 km/h (no spikes from
        bumps), judged by imu_lean. Taken every call so none carry over. */
-    float held_left;
-    float held_right;
+    imu_held_peak_t held_left;
+    imu_held_peak_t held_right;
     imu_lean_take_held_peaks(&held_left, &held_right);
+
+    /* Tracks: the IMU records the path around each new largest lean and
+       hands it over 10 s later; kept if it is still the day's peak. */
+    {
+        extra_acc_t *bucket = s_date_known ? &s_day_extra : &s_unsynced_extra;
+        ride_tracks_t *tracks = s_date_known ? &s_day_tracks : &s_unsynced_tracks;
+        imu_lean_set_track_floor(fmaxf(bucket->peak_left, held_left.deg),
+                                 fmaxf(bucket->peak_right, held_right.deg));
+        bool changed = false;
+        for (int side = 0; side < 2; side++) {
+            static ride_track_t track;   /* 300 B: off the task stack */
+            float deg;
+            const float peak = side == 0 ? bucket->peak_left : bucket->peak_right;
+            if (imu_lean_take_track(side, &track, &deg) && deg >= peak - 0.05f) {
+                if (side == 0) {
+                    tracks->left = track;
+                } else {
+                    tracks->right = track;
+                }
+                changed = true;
+            }
+        }
+        if (changed) {
+            save_tracks();
+        }
+    }
     if (kmh < LEAN_MIN_KMH) {
         return;
     }
@@ -372,8 +572,14 @@ static void add_lean(double kmh, double dt_s)
     }
     extra_acc_t *acc = s_date_known ? &s_day_extra : &s_unsynced_extra;
     const float deg = imu.lean_deg;
-    acc->peak_left = fmaxf(acc->peak_left, held_left);
-    acc->peak_right = fmaxf(acc->peak_right, held_right);
+    if (held_left.deg > acc->peak_left) {
+        acc->peak_left = held_left.deg;
+        acc->at_peak_left = held_moment(&held_left, -held_left.deg);
+    }
+    if (held_right.deg > acc->peak_right) {
+        acc->peak_right = held_right.deg;
+        acc->at_peak_right = held_moment(&held_right, held_right.deg);
+    }
     if (deg >= LEAN_AVG_MIN_DEG) {
         acc->r_deg_s += deg * dt_s;
         acc->r_s += dt_s;
@@ -393,6 +599,7 @@ static void add_speed(double kmh, double delta_m, double dt_s)
     extra_acc_t *acc = s_date_known ? &s_day_extra : &s_unsynced_extra;
     if (smoothed > acc->max_kmh) {
         acc->max_kmh = (float)smoothed;
+        acc->at_max_kmh = moment_now((float)smoothed);
     }
     if (kmh >= FAST_KMH) {
         acc->fast_m += delta_m;
@@ -414,6 +621,7 @@ static bool update_date(void)
             s_day_m += s_unsynced_m;
             s_day_ride_s += s_unsynced_ride_s;
             s_day_move_s += s_unsynced_move_s;
+            merge_tracks();
             extra_merge(&s_day_extra, &s_unsynced_extra);
         } else {
             ESP_LOGI(TAG, "New day %" PRIu32 " (saved day %" PRIu32 ")", today, s_date);
@@ -422,8 +630,11 @@ static bool update_date(void)
             s_day_ride_s = s_unsynced_ride_s;
             s_day_move_s = s_unsynced_move_s;
             s_day_extra = s_unsynced_extra;
+            s_day_tracks = s_unsynced_tracks;
         }
         s_unsynced_extra = (extra_acc_t){0};
+        s_unsynced_tracks = (ride_tracks_t){0};
+        save_tracks();
         s_unsynced_m = 0.0;
         s_unsynced_ride_s = 0.0;
         s_unsynced_move_s = 0.0;
@@ -437,6 +648,8 @@ static bool update_date(void)
                  s_date, s_day_m, s_day_ride_s);
         record_day();
         s_date = today;
+        s_day_tracks = (ride_tracks_t){0};
+        save_tracks();
         s_day_m = 0.0;
         s_day_ride_s = 0.0;
         s_day_move_s = 0.0;
@@ -469,6 +682,9 @@ static void trip_task(void *argument)
             s_day_move_s = s_unsynced_move_s = 0.0;
             s_day_extra = (extra_acc_t){0};
             s_unsynced_extra = (extra_acc_t){0};
+            s_day_tracks = (ride_tracks_t){0};
+            s_unsynced_tracks = (ride_tracks_t){0};
+            save_tracks();
             save_state();
             publish_view();
             saved_total_m = 0.0;
@@ -564,6 +780,7 @@ esp_err_t trip_odometer_start(void)
     }
 
     load_state();
+    load_tracks();
     publish_view();
     if (!is_calibrated()) {
         ESP_LOGW(TAG, "Wheel speed scale not calibrated; distance is not integrated");

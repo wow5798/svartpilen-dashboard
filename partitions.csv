@@ -1,14 +1,19 @@
-# Name,   Type, SubType, Offset,  Size, Flags
-# Same nvs/phy_init offsets as the IDF single-app tables, so the stored BLE
-# bond and trip data survive. 4 MB app: the Japanese font (28 px, 2 bpp,
-# JIS level 1 + 2 kanji, ~1.3 MB) does not fit in smaller tables. Keep the
-# app small: with SPIRAM_XIP_FROM_PSRAM its rodata is copied into PSRAM,
-# and a ~6.7 MB build left no room for the frame buffers. Flash is 16 MB.
-nvs,      data, nvs,     0x9000,  0x6000,
-phy_init, data, phy,     0xf000,  0x1000,
-factory,  app,  factory, 0x10000, 4M,
+# Name,   Type, SubType, Offset,   Size, Flags
+# nvs/phy_init at the IDF single-app offsets, coredump and history where
+# they were in the factory-app table, so the stored BLE bond, trip and
+# ride history data survive. ota_0 takes the old factory slot; otadata and
+# ota_1 were added after history (firmware update from the SD card).
+# 4 MB per app: the Japanese font (28 px, 2 bpp, JIS level 1 + 2 kanji,
+# ~1.3 MB) does not fit in smaller slots. Keep the app small: with
+# SPIRAM_XIP_FROM_PSRAM its rodata is copied into PSRAM, and a ~6.7 MB
+# build left no room for the frame buffers. Flash is 16 MB.
+nvs,      data, nvs,      0x9000,   0x6000,
+phy_init, data, phy,      0xf000,   0x1000,
+ota_0,    app,  ota_0,    0x10000,  4M,
 # Crash core dump (ESP_COREDUMP_ENABLE_TO_FLASH); read with idf.py coredump-info.
-coredump, data, coredump, ,       128K,
+coredump, data, coredump, 0x410000, 128K,
 # Daily ride history (one NVS key per day), separate from the small main
-# nvs partition. Added at the end so earlier offsets do not move.
-history,  data, nvs,     ,        64K,
+# nvs partition.
+history,  data, nvs,      0x430000, 64K,
+otadata,  data, ota,      0x440000, 0x2000,
+ota_1,    app,  ota_1,    0x450000, 4M,

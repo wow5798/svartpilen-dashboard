@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Svartpilen スクリーンショット</title>
+<style>
+  :root { color-scheme: dark; --bg: #080e15; --panel: #15212d; --line: #40505f;
+          --text: #f4f6f8; --muted: #aab5c1; --accent: #f58212; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 16px/1.5 -apple-system, "Hiragino Sans", sans-serif;
+         padding: max(16px, env(safe-area-inset-top)) 16px 32px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.hint { color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+  button { font: inherit; color: var(--text); background: var(--panel);
+           border: 1px solid var(--line); border-radius: 10px; padding: 12px 16px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #111;
+                   font-weight: 600; width: 100%; }
+  button:disabled { opacity: .5; }
+  #status { color: var(--muted); font-size: 14px; min-height: 1.5em; margin: 12px 0; }
+  #status.error { color: #ff6b6b; }
+  ul { list-style: none; padding: 0; margin: 0; }
+  li { display: flex; align-items: center; justify-content: space-between;
+       padding: 10px 0; border-bottom: 1px solid var(--line); }
+  li .size { color: var(--muted); font-size: 13px; margin-left: 8px; }
+  progress { width: 100%; height: 8px; accent-color: var(--accent); }
+  #viewer { margin-top: 20px; }
+  #viewer img { width: 100%; border-radius: 8px; display: block;
+                -webkit-touch-callout: default; }
+  #viewer .actions { display: flex; gap: 8px; margin-top: 10px; }
+  #viewer .actions button { flex: 1; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<h1>Svartpilen スクリーンショット</h1>
+<p class="hint">Bluefy で開いてください。ダッシュボードの電源を入れ、iPhone とつながった状態で「接続」を押します。</p>
+
+<button id="connect" class="primary">接続</button>
+<div id="status"></div>
+<progress id="progress" class="hidden" max="1" value="0"></progress>
+<ul id="list"></ul>
+
+<div id="viewer" class="hidden">
+  <img id="image" alt="">
+  <div class="actions">
+    <button id="share">写真に保存 / 共有</button>
+  </div>
+  <p class="hint">保存できないときは、画像を長押しして「"写真"に保存」を選んでください。</p>
+</div>
+
+<script>
+const SVC  = '5a1e0001-7b3c-4c8e-9d2f-6a1b2c3d4e5f';
+const LIST = '5a1e0002-7b3c-4c8e-9d2f-6a1b2c3d4e5f';
+const CTRL = '5a1e0003-7b3c-4c8e-9d2f-6a1b2c3d4e5f';
+const DATA = '5a1e0004-7b3c-4c8e-9d2f-6a1b2c3d4e5f';
+const START = 0xFFFFFFFF, ERROR = 0xFFFFFFFE;
+
+const $ = (id) => document.getElementById(id);
+let chars = null;          // {list, ctrl, data}
+let incoming = null;       // {name, buf, received, resolve, reject}
+let current = null;        // {name, blob}
+
+// Bluefy may reject with a string or an object without .message.
+function describe(e) {
+  if (e == null) return '不明なエラー';
+  if (typeof e === 'string') return e;
+  const parts = [e.name, e.message, e.code].filter((x) => x != null && x !== '');
+  return parts.length ? parts.join(' / ') : String(e);
+}
+
+function status(text, error = false) {
+  $('status').textContent = text;
+  $('status').classList.toggle('error', error);
+}
+
+function onData(event) {
+  const v = event.target.value;
+  if (!incoming || v.byteLength < 4) return;
+  const offset = v.getUint32(0, true);
+  if (offset === ERROR) {
+    incoming.reject(new Error('ダッシュボードが読み出せませんでした（SD カードを確認）'));
+    incoming = null;
+    return;
+  }
+  if (offset === START) {
+    incoming.buf = new Uint8Array(v.getUint32(4, true));
+    incoming.received = 0;
+    $('progress').max = incoming.buf.length;
+    return;
+  }
+  if (!incoming.buf) return;
+  const bytes = new Uint8Array(v.buffer, v.byteOffset + 4, v.byteLength - 4);
+  incoming.buf.set(bytes, offset);
+  incoming.received += bytes.length;
+  $('progress').value = incoming.received;
+  if (incoming.received >= incoming.buf.length) {
+    incoming.resolve(incoming.buf);
+    incoming = null;
+  }
+}
+
+async function connect() {
+  if (!navigator.bluetooth) {
+    status('このブラウザは Web Bluetooth に対応していません。Bluefy で開いてください。', true);
+    return;
+  }
+  let step = '機器の選択';
+  try {
+    status('ダッシュボードを探しています…');
+    const device = await navigator.bluetooth.requestDevice({
+      filters: [{ namePrefix: 'SVARTPILEN' }],
+      optionalServices: [SVC],
+    });
+    device.addEventListener('gattserverdisconnected', () => {
+      chars = null;
+      status('切断されました。もう一度「接続」を押してください。', true);
+    });
+    step = '接続（gatt.connect）';
+    status('接続しています…');
+    const server = await device.gatt.connect();
+    step = '転送サービスの検索';
+    status('転送サービスを探しています…');
+    const svc = await server.getPrimaryService(SVC);
+    step = '特性の取得';
+    chars = {
+      list: await svc.getCharacteristic(LIST),
+      ctrl: await svc.getCharacteristic(CTRL),
+      data: await svc.getCharacteristic(DATA),
+    };
+    step = '通知の開始';
+    chars.data.addEventListener('characteristicvaluechanged', onData);
+    await chars.data.startNotifications();
+    step = '一覧の読み出し';
+    $('connect').textContent = '一覧を更新';
+    await refreshList();
+  } catch (e) {
+    chars = null;
+    status(`接続できませんでした（${step}）: ${describe(e)}`, true);
+  }
+}
+
+async function refreshList() {
+  const value = await chars.list.readValue();
+  const text = new TextDecoder().decode(value);
+  const list = $('list');
+  list.textContent = '';
+  if (text.startsWith('NO SD CARD')) {
+    status('ダッシュボードに SD カードがありません。', true);
+    return;
+  }
+  const lines = text.split('\n').filter(Boolean);
+  status(lines.length ? `${lines.length} 枚（新しい順）` : 'スクリーンショットはまだありません。');
+  for (const line of lines) {
+    const [name, size] = line.split(' ');
+    const li = document.createElement('li');
+    const label = document.createElement('span');
+    label.textContent = name;
+    const kb = document.createElement('span');
+    kb.className = 'size';
+    kb.textContent = `${Math.round(Number(size) / 1024)} KB`;
+    label.appendChild(kb);
+    const open = document.createElement('button');
+    open.textContent = '開く';
+    open.addEventListener('click', () => fetchShot(name));
+    li.append(label, open);
+    list.appendChild(li);
+  }
+}
+
+async function fetchShot(name) {
+  if (!chars || incoming) return;
+  try {
+    status(`${name} を受信中…`);
+    $('progress').value = 0;
+    $('progress').classList.remove('hidden');
+    const done = new Promise((resolve, reject) => {
+      incoming = { name, buf: null, received: 0, resolve, reject };
+    });
+    await chars.ctrl.writeValue(new TextEncoder().encode('GET ' + name));
+    const started = performance.now();
+    const bytes = await done;
+    const seconds = ((performance.now() - started) / 1000).toFixed(1);
+    const blob = new Blob([bytes], { type: 'image/jpeg' });
+    current = { name, blob };
+    const img = $('image');
+    if (img.src) URL.revokeObjectURL(img.src);
+    img.src = URL.createObjectURL(blob);
+    $('viewer').classList.remove('hidden');
+    status(`${name}（${Math.round(bytes.length / 1024)} KB、${seconds} 秒）`);
+    $('viewer').scrollIntoView({ behavior: 'smooth' });
+  } catch (e) {
+    incoming = null;
+    status('受信できませんでした: ' + describe(e), true);
+  } finally {
+    $('progress').classList.add('hidden');
+  }
+}
+
+async function share() {
+  if (!current) return;
+  const file = new File([current.blob], current.name, { type: 'image/jpeg' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file] });
+    } catch (e) {
+      if (e.name !== 'AbortError') status('共有できませんでした: ' + describe(e), true);
+    }
+  } else {
+    status('共有に対応していません。画像を長押しして保存してください。', true);
+  }
+}
+
+$('connect').addEventListener('click', () => (chars ? refreshList() : connect()));
+$('share').addEventListener('click', share);
+</script>
+</body>
+</html>

@@ -6,15 +6,18 @@ idf_component_register(
         "can_diag.c"
         "ble_time.c"
         "ble_hid.c"
+        "ble_shot.c"
         "ble_ams.c"
         "ble_ancs.c"
         "di_button.c"
         "fuel_gauge.c"
+        "fw_update.c"
         "history_view.c"
         "imu_lean.c"
         "lean_view.c"
         "lv_mem_psram.c"
         "ride_history.c"
+        "sd_card.c"
         "sys_diag.c"
         "trip_odometer.c"
         "font_dinish_bold_28.c"
@@ -32,7 +35,8 @@ idf_component_register(
     INCLUDE_DIRS
         "."
         "../components"
-    REQUIRES esp_driver_twai esp_driver_i2c esp_app_format bt nvs_flash espcoredump)
+    REQUIRES esp_driver_twai esp_driver_i2c esp_driver_spi esp_driver_sdspi sdmmc fatfs espressif__esp_new_jpeg
+             esp_app_format app_update esp_timer bt nvs_flash espcoredump)
 
 idf_build_get_property(build_components BUILD_COMPONENTS)
 if("lvgl" IN_LIST build_components)
