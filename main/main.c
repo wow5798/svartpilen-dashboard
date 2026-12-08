@@ -218,7 +218,7 @@ static void create_rpm_scale(lv_obj_t *screen)
                &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_CENTER);
     make_label(screen, "8,000", rpm_bar_x(8000) - 50, 124, 100, 20,
                &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_CENTER);
-    make_label(screen, "10,000", RPM_BAR_X + RPM_BAR_W - 80, 124, 80, 20,
+    make_label(screen, "RPM", RPM_BAR_X + RPM_BAR_W - 80, 124, 80, 20,
                &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_RIGHT);
 }
 
