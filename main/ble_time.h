@@ -21,3 +21,8 @@ esp_err_t ble_time_start(void);
 
 /* True once at least one valid Current Time value has been applied. */
 bool ble_time_is_synced(void);
+
+/* Pairing uses a 6-digit passkey shown on the dashboard and typed on the
+   iPhone (MITM protection); unauthenticated links are refused. Returns
+   the passkey to show while a pairing waits for it, -1 otherwise. */
+int ble_time_pairing_passkey(void);

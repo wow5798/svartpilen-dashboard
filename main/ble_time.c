@@ -12,6 +12,7 @@
 #include <time.h>
 
 #include "esp_log.h"
+#include "esp_random.h"
 #include "host/ble_hs.h"
 #include "host/util/util.h"
 #include "nimble/nimble_port.h"
@@ -42,6 +43,14 @@ static uint16_t s_time_val_handle;   /* 0x2A2B value handle, 0 = none */
 static uint8_t s_time_properties;
 
 static bool s_adv_fast;
+
+/* Passkey shown on the screen during pairing, -1 = none. */
+static atomic_int s_passkey = -1;
+
+int ble_time_pairing_passkey(void)
+{
+    return atomic_load(&s_passkey);
+}
 
 /* GATT database version: bump when services are added or changed. iOS
    caches a bonded accessory's services; on a new version the dashboard
@@ -346,8 +355,27 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         }
         return 0;
 
+    case BLE_GAP_EVENT_PASSKEY_ACTION:
+        if (event->passkey.params.action == BLE_SM_IOACT_DISP) {
+            /* The iPhone asks for the code shown on the dashboard. */
+            struct ble_sm_io io = {
+                .action = BLE_SM_IOACT_DISP,
+                .passkey = esp_random() % 1000000,
+            };
+            atomic_store(&s_passkey, (int)io.passkey);
+            ESP_LOGI(TAG, "Pairing: passkey shown on the screen");
+            const int rc = ble_sm_inject_io(event->passkey.conn_handle, &io);
+            if (rc != 0) {
+                ESP_LOGW(TAG, "Passkey inject failed: rc=%d", rc);
+            }
+        } else {
+            ESP_LOGW(TAG, "Unsupported pairing action %d", event->passkey.params.action);
+        }
+        return 0;
+
     case BLE_GAP_EVENT_ENC_CHANGE:
         if (event->enc_change.status != 0) {
+            atomic_store(&s_passkey, -1);
             const int status = event->enc_change.status;
             const bool have_desc =
                 ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0;
@@ -371,6 +399,17 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             }
             ble_gap_terminate(event->enc_change.conn_handle,
                               BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        atomic_store(&s_passkey, -1);
+        /* Only a passkey-authenticated bond may use the dashboard: an
+           old Just Works bond, or anyone pairing without seeing the code,
+           is dropped (the iPhone then has to pair again with the code). */
+        if (ble_gap_conn_find(event->enc_change.conn_handle, &desc) == 0 &&
+            !desc.sec_state.authenticated) {
+            ESP_LOGW(TAG, "Link not authenticated (no passkey): dropping the bond");
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+            ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_AUTH_FAIL);
             return 0;
         }
         ESP_LOGI(TAG, "Link encrypted; discovering CTS");
@@ -416,6 +455,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DISCONNECT:
+        atomic_store(&s_passkey, -1);
         s_time_val_handle = 0;
         ble_hid_on_disconnect();
         ble_ams_on_disconnect();
@@ -611,11 +651,13 @@ esp_err_t ble_time_start(void)
     ble_hs_cfg.sync_cb = on_sync;
     ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
 
-    /* Just Works pairing with bonding. ID keys are exchanged so the iPhone's
-       private address is recognised on reconnect. */
-    ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_NO_IO;
+    /* Passkey pairing with bonding: the dashboard displays a 6-digit code
+       that is typed on the iPhone (LE Secure Connections, MITM protected).
+       ID keys are exchanged so the iPhone's private address is recognised
+       on reconnect. */
+    ble_hs_cfg.sm_io_cap = BLE_SM_IO_CAP_DISP_ONLY;
     ble_hs_cfg.sm_bonding = 1;
-    ble_hs_cfg.sm_mitm = 0;
+    ble_hs_cfg.sm_mitm = 1;
     ble_hs_cfg.sm_sc = 1;
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;

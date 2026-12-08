@@ -416,6 +416,8 @@ static lv_obj_t *notice_toast;
 static uint32_t notice_toast_until_ms;
 static lv_obj_t *update_overlay;
 static lv_obj_t *update_label;
+static lv_obj_t *pair_overlay;
+static lv_obj_t *pair_code;
 
 static void show_toast(const char *text)
 {
@@ -477,6 +479,28 @@ static void create_notices(void)
     lv_obj_set_style_text_align(update_label, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
     lv_obj_center(update_label);
     lv_obj_set_hidden(update_overlay, true);
+
+    /* BLE pairing: the code to type on the iPhone. */
+    pair_overlay = lv_obj_create(lv_layer_top());
+    lv_obj_remove_style_all(pair_overlay);
+    lv_obj_set_size(pair_overlay, EXAMPLE_LCD_H_RES, EXAMPLE_LCD_V_RES);
+    lv_obj_set_style_bg_color(pair_overlay, lv_color_hex(0x080E15), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(pair_overlay, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_t *title = lv_label_create(pair_overlay);
+    lv_label_set_text(title, "BLUETOOTH PAIRING");
+    lv_obj_set_style_text_font(title, &lv_font_dinish_semibold_28, LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, lv_color_hex(C_TEXT), LV_PART_MAIN);
+    lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 90);
+    pair_code = lv_label_create(pair_overlay);
+    lv_obj_set_style_text_font(pair_code, &lv_font_dinish_bold_112, LV_PART_MAIN);
+    lv_obj_set_style_text_color(pair_code, lv_color_hex(C_ORANGE), LV_PART_MAIN);
+    lv_obj_align(pair_code, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_t *hint = lv_label_create(pair_overlay);
+    lv_label_set_text(hint, "ENTER THIS CODE ON THE IPHONE");
+    lv_obj_set_style_text_font(hint, &lv_font_dinish_semibold_20, LV_PART_MAIN);
+    lv_obj_set_style_text_color(hint, lv_color_hex(C_MUTED), LV_PART_MAIN);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -90);
+    lv_obj_set_hidden(pair_overlay, true);
 }
 
 /* Toast timeout, screenshot result, firmware update progress. */
@@ -494,6 +518,19 @@ static void toast_ui_update(lv_timer_t *timer)
     if (!lv_obj_has_flag(notice_toast, LV_OBJ_FLAG_HIDDEN) &&
         (int32_t)(esp_log_timestamp() - notice_toast_until_ms) >= 0) {
         lv_obj_set_hidden(notice_toast, true);
+    }
+
+    static int shown_passkey = -2;
+    const int passkey = ble_time_pairing_passkey();
+    if (passkey != shown_passkey) {
+        shown_passkey = passkey;
+        if (passkey >= 0) {
+            char code[16];
+            snprintf(code, sizeof(code), "%03d %03d", passkey / 1000, passkey % 1000);
+            lv_label_set_text(pair_code, code);
+            lv_obj_align(pair_code, LV_ALIGN_CENTER, 0, 0);
+        }
+        lv_obj_set_hidden(pair_overlay, passkey < 0);
     }
 
     static int shown_progress = -2;

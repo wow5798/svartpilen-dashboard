@@ -96,12 +96,15 @@ static const struct ble_gatt_svc_def SERVICES[] = {
             {
                 .uuid = &LIST_UUID.u,
                 .access_cb = access_list,
-                .flags = BLE_GATT_CHR_F_READ,
+                /* Only the paired iPhone (passkey-authenticated link). */
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_READ_ENC |
+                         BLE_GATT_CHR_F_READ_AUTHEN,
             },
             {
                 .uuid = &CTRL_UUID.u,
                 .access_cb = access_ctrl,
-                .flags = BLE_GATT_CHR_F_WRITE,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_ENC |
+                         BLE_GATT_CHR_F_WRITE_AUTHEN,
             },
             {
                 .uuid = &DATA_UUID.u,
