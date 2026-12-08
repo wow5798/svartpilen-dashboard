@@ -410,7 +410,7 @@ static void fuel_touch_event(lv_event_t *event)
     }
 }
 
-/* Screenshot (swipe up on the dashboard / lean screen) and firmware
+/* Screenshot (swipe down on any screen) and firmware
    update notices, on the top layer so they are not in the picture. */
 static lv_obj_t *notice_toast;
 static uint32_t notice_toast_until_ms;
@@ -512,8 +512,8 @@ static void toast_ui_update(lv_timer_t *timer)
 }
 
 /* Left swipe on the dashboard (below the header) opens the ride
-   history screen, a right swipe the lean-angle screen, a swipe up saves
-   a screenshot. Ignored
+   history screen, a right swipe the lean-angle screen, a swipe down
+   saves a screenshot. Ignored
    while the refuel overlay is open. */
 static void dash_gesture_event(lv_event_t *event)
 {
@@ -528,7 +528,7 @@ static void dash_gesture_event(lv_event_t *event)
         lv_screen_load(history_screen);
     } else if (lean_screen != NULL && dir == LV_DIR_RIGHT) {
         lv_screen_load(lean_screen);
-    } else if (dir == LV_DIR_TOP) {
+    } else if (dir == LV_DIR_BOTTOM) {
         take_screenshot();
     }
 }
@@ -560,7 +560,7 @@ static void lean_cal_event(lv_event_t *event)
 }
 
 /* Left swipe on the lean-angle screen returns to the dashboard; a swipe
-   up saves a screenshot. */
+   down saves a screenshot. */
 static void lean_gesture_event(lv_event_t *event)
 {
     if (lv_event_get_code(event) != LV_EVENT_GESTURE) {
@@ -569,7 +569,7 @@ static void lean_gesture_event(lv_event_t *event)
     const lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
     if (dir == LV_DIR_LEFT && dash_screen != NULL) {
         lv_screen_load(dash_screen);
-    } else if (dir == LV_DIR_TOP) {
+    } else if (dir == LV_DIR_BOTTOM) {
         take_screenshot();
     }
 }
@@ -1197,7 +1197,7 @@ void app_main(void)
 
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         create_dashboard();
-        history_screen = history_view_create(dash_screen);
+        history_screen = history_view_create(dash_screen, take_screenshot);
         lean_screen = lean_view_create(lean_gesture_event, lean_cal_event);
         lv_timer_create(can_ui_update, 100, NULL);
         lv_timer_create(clock_ui_update, 1000, NULL);

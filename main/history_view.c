@@ -66,6 +66,7 @@ typedef struct {
 
 static lv_obj_t *s_screen;
 static lv_obj_t *s_back;
+static void (*s_screenshot)(void);
 static row_t s_rows[ROWS];
 static row_t s_month;
 static lv_obj_t *s_page_label;
@@ -414,14 +415,14 @@ static void gesture_event(lv_event_t *event)
         lv_screen_load(s_back);
         return;
     }
-    if (dir == LV_DIR_TOP) {          /* swipe up: older days */
-        s_page++;
-    } else if (dir == LV_DIR_BOTTOM && s_page > 0) {
-        s_page--;
-    } else {
-        return;
+    if (dir == LV_DIR_TOP) {
+        /* Older days; after the last page, back to today. */
+        const int pages = (ride_history_count() + 1 + ROWS - 1) / ROWS;
+        s_page = s_page + 1 >= pages ? 0 : s_page + 1;
+        refresh();
+    } else if (dir == LV_DIR_BOTTOM && s_screenshot != NULL) {
+        s_screenshot();
     }
-    refresh();
 }
 
 static void close_confirm(void)
@@ -645,7 +646,20 @@ static void close_detail(void)
 static void detail_click_event(lv_event_t *event)
 {
     (void)event;
-    close_detail();
+    if (!s_gestured) {   /* a swipe (screenshot) keeps it open */
+        close_detail();
+    }
+}
+
+/* Swipe down on the detail / track view: screenshot of it. */
+static void overlay_gesture_event(lv_event_t *event)
+{
+    (void)event;
+    s_gestured = true;
+    if (lv_indev_get_gesture_dir(lv_indev_active()) == LV_DIR_BOTTOM &&
+        s_screenshot != NULL) {
+        s_screenshot();
+    }
 }
 
 static void pressed_event(lv_event_t *event)
@@ -800,11 +814,16 @@ static void show_track(int side)
 static void track_close_event(lv_event_t *event)
 {
     (void)event;
-    lv_obj_add_flag(s_track, LV_OBJ_FLAG_HIDDEN);
+    if (!s_gestured) {
+        lv_obj_add_flag(s_track, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 static void card_click_event(lv_event_t *event)
 {
+    if (s_gestured) {
+        return;
+    }
     show_track((int)(intptr_t)lv_event_get_user_data(event));
 }
 
@@ -832,6 +851,8 @@ static void create_track_view(lv_obj_t *screen)
     lv_obj_remove_flag(s_track, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(s_track, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(s_track, track_close_event, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_track, overlay_gesture_event, LV_EVENT_GESTURE, NULL);
+    lv_obj_add_event_cb(s_track, pressed_event, LV_EVENT_PRESSED, NULL);
 
     lv_obj_t *box = lv_obj_create(s_track);
     lv_obj_remove_style_all(box);
@@ -907,6 +928,7 @@ static void make_card(lv_obj_t *parent, int card, int x, const char *title,
         lv_obj_set_style_bg_color(box, lv_color_hex(C_PANEL), LV_STATE_PRESSED);
         lv_obj_add_event_cb(box, card_click_event, LV_EVENT_CLICKED,
                             (void *)(intptr_t)(card == CARD_LEAN_L ? 0 : 1));
+        lv_obj_add_event_cb(box, pressed_event, LV_EVENT_PRESSED, NULL);
     }
 
     make_text(box, title, 0, 14, 224, 26, &lv_font_dinish_bold_28, color,
@@ -946,6 +968,8 @@ static void create_detail(lv_obj_t *screen)
     lv_obj_remove_flag(s_detail, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(s_detail, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(s_detail, detail_click_event, LV_EVENT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_detail, overlay_gesture_event, LV_EVENT_GESTURE, NULL);
+    lv_obj_add_event_cb(s_detail, pressed_event, LV_EVENT_PRESSED, NULL);
 
     lv_obj_t *box = lv_obj_create(s_detail);
     lv_obj_remove_style_all(box);
@@ -986,9 +1010,10 @@ static void screen_loaded_event(lv_event_t *event)
     refresh();
 }
 
-lv_obj_t *history_view_create(lv_obj_t *back_screen)
+lv_obj_t *history_view_create(lv_obj_t *back_screen, void (*screenshot)(void))
 {
     s_back = back_screen;
+    s_screenshot = screenshot;
     lv_obj_t *screen = lv_obj_create(NULL);
     s_screen = screen;
     lv_obj_remove_style_all(screen);
