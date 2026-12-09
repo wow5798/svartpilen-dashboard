@@ -309,6 +309,7 @@ static const int CORNER_BOX_X[2] = {110, 510};
 static lv_obj_t *s_corner_run[2][CORNER_RUNS];
 static lv_obj_t *s_corner_start[2];
 static lv_obj_t *s_corner_peak[2];
+static lv_obj_t *s_corner_empty[2];   /* placeholder until the first corner */
 static lv_point_precise_t s_corner_pts[2][IMU_CORNER_POINTS];
 
 static uint32_t lean_color(int deg)
@@ -320,6 +321,9 @@ static uint32_t lean_color(int deg)
 
 static lv_obj_t *make_rect(lv_obj_t *parent, int x, int y, int w, int h,
                            uint32_t color, int radius);
+static lv_obj_t *make_text(lv_obj_t *parent, const char *text, int x, int y,
+                           int w, int h, const lv_font_t *font, uint32_t color,
+                           lv_text_align_t align);
 
 static lv_obj_t *make_dot(lv_obj_t *parent, int size, uint32_t color)
 {
@@ -343,6 +347,11 @@ static void create_corners(lv_obj_t *screen)
                                   CORNER_BOX_W, CORNER_BOX_H, 0x0D1620, 8);
         lv_obj_set_style_border_color(box, lv_color_hex(C_BAR_OFF), LV_PART_MAIN);
         lv_obj_set_style_border_width(box, 1, LV_PART_MAIN);
+        s_corner_empty[side] = make_text(screen, side == 0 ? "LAST CORNER L" : "LAST CORNER R",
+                                         CORNER_BOX_X[side],
+                                         CORNER_BOX_Y + CORNER_BOX_H / 2 - 10,
+                                         CORNER_BOX_W, 20, &lv_font_dinish_semibold_16,
+                                         C_PEAK, LV_TEXT_ALIGN_CENTER);
         for (int i = 0; i < CORNER_RUNS; i++) {
             s_corner_run[side][i] = make_line(screen, C_PEAK, 4);
             lv_obj_set_hidden(s_corner_run[side][i], true);
@@ -393,6 +402,7 @@ void lean_view_set_corner(int side, const imu_corner_t *corner)
     const imu_corner_t *c = corner != NULL && corner->valid && corner->count >= 2
                             ? corner : NULL;
     corner_numbers(side, c);
+    lv_obj_set_hidden(s_corner_empty[side], c != NULL);
     for (int i = 0; i < CORNER_RUNS; i++) {
         lv_obj_set_hidden(s_corner_run[side][i], true);
     }
