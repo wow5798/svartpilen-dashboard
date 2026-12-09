@@ -20,6 +20,7 @@ idf_component_register(
         "lv_mem_psram.c"
         "ride_history.c"
         "sd_card.c"
+        "settings_view.c"
         "sys_diag.c"
         "trip_odometer.c"
         "font_dinish_bold_28.c"
