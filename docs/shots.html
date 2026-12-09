@@ -24,6 +24,8 @@
   li { display: flex; align-items: center; justify-content: space-between;
        padding: 10px 0; border-bottom: 1px solid var(--line); }
   li .size { color: var(--muted); font-size: 13px; margin-left: 8px; }
+  li .buttons { display: flex; gap: 8px; }
+  button.danger { color: #ff6b6b; border-color: #6b2a2a; }
   progress { width: 100%; height: 8px; accent-color: var(--accent); }
   #viewer { margin-top: 20px; }
   #viewer img { width: 100%; border-radius: 8px; display: block;
@@ -46,6 +48,7 @@
   <img id="image" alt="">
   <div class="actions">
     <button id="share">写真に保存 / 共有</button>
+    <button id="delete" class="danger">削除</button>
   </div>
   <p class="hint">保存できないときは、画像を長押しして「"写真"に保存」を選んでください。</p>
 </div>
@@ -55,11 +58,12 @@ const SVC  = '5a1e0001-7b3c-4c8e-9d2f-6a1b2c3d4e5f';
 const LIST = '5a1e0002-7b3c-4c8e-9d2f-6a1b2c3d4e5f';
 const CTRL = '5a1e0003-7b3c-4c8e-9d2f-6a1b2c3d4e5f';
 const DATA = '5a1e0004-7b3c-4c8e-9d2f-6a1b2c3d4e5f';
-const START = 0xFFFFFFFF, ERROR = 0xFFFFFFFE;
+const START = 0xFFFFFFFF, ERROR = 0xFFFFFFFE, DELETED = 0xFFFFFFFD;
 
 const $ = (id) => document.getElementById(id);
 let chars = null;          // {list, ctrl, data}
 let incoming = null;       // {name, buf, received, resolve, reject}
+let deleting = null;       // {name, resolve, reject}
 let current = null;        // {name, blob}
 
 // Bluefy may reject with a string or an object without .message.
@@ -77,8 +81,15 @@ function status(text, error = false) {
 
 function onData(event) {
   const v = event.target.value;
-  if (!incoming || v.byteLength < 4) return;
+  if (v.byteLength < 4) return;
   const offset = v.getUint32(0, true);
+  if (deleting) {
+    if (offset === DELETED) deleting.resolve();
+    else if (offset === ERROR) deleting.reject(new Error('削除できませんでした（SD カードを確認）'));
+    deleting = null;
+    return;
+  }
+  if (!incoming) return;
   if (offset === ERROR) {
     incoming.reject(new Error('ダッシュボードが読み出せませんでした（SD カードを確認）'));
     incoming = null;
@@ -164,13 +175,20 @@ async function refreshList() {
     const open = document.createElement('button');
     open.textContent = '開く';
     open.addEventListener('click', () => fetchShot(name));
-    li.append(label, open);
+    const del = document.createElement('button');
+    del.textContent = '削除';
+    del.className = 'danger';
+    del.addEventListener('click', () => deleteShot(name));
+    const buttons = document.createElement('span');
+    buttons.className = 'buttons';
+    buttons.append(open, del);
+    li.append(label, buttons);
     list.appendChild(li);
   }
 }
 
 async function fetchShot(name) {
-  if (!chars || incoming) return;
+  if (!chars || incoming || deleting) return;
   try {
     status(`${name} を受信中…`);
     $('progress').value = 0;
@@ -198,6 +216,34 @@ async function fetchShot(name) {
   }
 }
 
+async function deleteShot(name) {
+  if (!chars || incoming || deleting) return;
+  if (!confirm(`${name} を削除しますか？\nダッシュボードの SD カードから消えます。`)) return;
+  try {
+    status(`${name} を削除しています…`);
+    const done = new Promise((resolve, reject) => {
+      deleting = { name, resolve, reject };
+      setTimeout(() => {
+        if (deleting && deleting.name === name) {
+          deleting = null;
+          reject(new Error('応答がありません'));
+        }
+      }, 10000);
+    });
+    await chars.ctrl.writeValue(new TextEncoder().encode('DEL ' + name));
+    await done;
+    if (current && current.name === name) {
+      current = null;
+      $('viewer').classList.add('hidden');
+    }
+    await refreshList();
+    status(`${name} を削除しました。`);
+  } catch (e) {
+    deleting = null;
+    status('削除できませんでした: ' + describe(e), true);
+  }
+}
+
 async function share() {
   if (!current) return;
   const file = new File([current.blob], current.name, { type: 'image/jpeg' });
@@ -214,6 +260,7 @@ async function share() {
 
 $('connect').addEventListener('click', () => (chars ? refreshList() : connect()));
 $('share').addEventListener('click', share);
+$('delete').addEventListener('click', () => current && deleteShot(current.name));
 </script>
 </body>
 </html>

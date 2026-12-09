@@ -244,9 +244,10 @@ iPhoneのSafariはWeb Bluetoothに非対応なので、Web Bluetooth対応ブラ
 
 1. ダッシュボードとiPhoneがつながった状態で、Bluefyでページを開いて「接続」を押し、`SVARTPILEN-701` を選ぶ。
 2. 一覧から「開く」で受信し、「写真に保存 / 共有」（または画像の長押し）で写真に保存する。
+3. 要らない画像は、一覧か表示中の画像の「削除」で、確認のあとダッシュボードのSDカードから消す（1枚ずつ）。番号は使い回さない。
 
 - ダッシュボードはiPhoneとつながっている間も、名前だけの接続不可アドバタイズ（300 ms）を続ける。Bluefyはそれを見つけ、既存のBLEリンクでGATTを使う。
-- サービス `5a1e0001-7b3c-4c8e-9d2f-6a1b2c3d4e5f`：LIST（読み出し、ファイル一覧）、CTRL（書き込み `GET SSnnnnn.JPG`）、DATA（通知、`[offset u32][データ]`、`0xFFFFFFFF`+サイズで開始、`0xFFFFFFFE`でエラー）。読み出しのみで、カードへの書き込みや削除はしない。
+- サービス `5a1e0001-7b3c-4c8e-9d2f-6a1b2c3d4e5f`：LIST（読み出し、ファイル一覧）、CTRL（書き込み `GET SSnnnnn.JPG` / `DEL SSnnnnn.JPG`）、DATA（通知、`[offset u32][データ]`、`0xFFFFFFFF`+サイズで開始、`0xFFFFFFFE`でエラー、`0xFFFFFFFD`で削除完了）。消せるのは `SHOTS/` の `SSnnnnn.JPG` だけ。
 
 ## SDカードからのファームウェア更新
 

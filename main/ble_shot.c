@@ -1,5 +1,6 @@
 #include "ble_shot.h"
 
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -24,12 +25,14 @@ static const ble_uuid128_t DATA_UUID = SHOT_UUID(0x04);
 
 #define OFFSET_START 0xFFFFFFFFu
 #define OFFSET_ERROR 0xFFFFFFFEu
+#define OFFSET_DELETED 0xFFFFFFFDu
 
 #define TASK_STACK    4096
 #define TASK_PRIORITY 2
 
 typedef struct {
     uint16_t conn_handle;
+    bool del;            /* DEL instead of GET */
     char name[16];
 } request_t;
 
@@ -70,7 +73,11 @@ static int access_ctrl(uint16_t conn_handle, uint16_t attr_handle,
     }
     text[len] = '\0';
     request_t req = {.conn_handle = conn_handle};
-    if (sscanf(text, "GET %15s", req.name) != 1) {
+    if (sscanf(text, "GET %15s", req.name) == 1) {
+        req.del = false;
+    } else if (sscanf(text, "DEL %15s", req.name) == 1) {
+        req.del = true;
+    } else {
         return BLE_ATT_ERR_UNLIKELY;
     }
     /* Only one transfer at a time; a second request waits. */
@@ -146,6 +153,11 @@ static void transfer_task(void *arg)
     request_t req;
     for (;;) {
         xQueueReceive(s_requests, &req, portMAX_DELAY);
+        if (req.del) {
+            const esp_err_t err = sd_card_delete_shot(req.name);
+            notify(req.conn_handle, err == ESP_OK ? OFFSET_DELETED : OFFSET_ERROR, NULL, 0);
+            continue;
+        }
         uint8_t *data = NULL;
         size_t len = 0;
         const esp_err_t err = sd_card_read_shot(req.name, &data, &len);

@@ -195,6 +195,29 @@ esp_err_t sd_card_read_shot(const char *name, uint8_t **data, size_t *len)
     return err;
 }
 
+esp_err_t sd_card_delete_shot(const char *name)
+{
+    int n;
+    if (!s_mounted || sscanf(name, "SS%5d.JPG", &n) != 1 || n <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    char path[48];
+    snprintf(path, sizeof(path), SHOT_DIR "/SS%05d.JPG", n);
+    if (!waveshare_exio_lock(2000)) {
+        return ESP_ERR_TIMEOUT;
+    }
+    struct stat st;
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    if (stat(path, &st) == 0) {
+        err = unlink(path) == 0 ? ESP_OK : ESP_FAIL;
+    }
+    /* The next number is kept: a new shot never reuses a deleted name. */
+    scan_shots();
+    waveshare_exio_unlock();
+    ESP_LOGI(TAG, "delete %s: %s", path, esp_err_to_name(err));
+    return err;
+}
+
 /* RGB565 screen -> SHOTS/SSnnnnn.JPG. Caller holds the EXIO lock. */
 static int write_screenshot(const uint16_t *px, int w, int h)
 {

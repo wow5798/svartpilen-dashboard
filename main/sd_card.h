@@ -41,5 +41,9 @@ void sd_card_shot_list(char *out, size_t size);
    with heap_caps_free. Blocks while the card is busy. */
 esp_err_t sd_card_read_shot(const char *name, uint8_t **data, size_t *len);
 
+/* Deletes SHOTS/<name> (SSnnnnn.JPG only) and refreshes the list.
+   Blocks while the card is busy. ESP_ERR_NOT_FOUND when it is not there. */
+esp_err_t sd_card_delete_shot(const char *name);
+
 /* Card mounted. */
 bool sd_card_mounted(void);
