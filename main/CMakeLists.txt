@@ -9,6 +9,7 @@ idf_component_register(
         "ble_shot.c"
         "ble_ams.c"
         "ble_ancs.c"
+        "boot_summary.c"
         "di_button.c"
         "fuel_gauge.c"
         "fw_update.c"

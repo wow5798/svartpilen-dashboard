@@ -11,6 +11,7 @@
 #include "ble_ams.h"
 #include "ble_ancs.h"
 #include "ble_time.h"
+#include "boot_summary.h"
 #include "can_bus.h"
 #include "di_button.h"
 #include "fuel_gauge.h"
@@ -1238,10 +1239,19 @@ void app_main(void)
 
     ESP_ERROR_CHECK(esp_lv_adapter_start());
 
+    /* Past days' distance / riding time (own NVS partition); before the
+       trip odometer, which records each day as it closes. Started before
+       the UI so the boot summary can read the last ride. */
+    esp_err_t history_result = ride_history_start();
+    if (history_result != ESP_OK) {
+        ESP_LOGE(TAG, "Ride history unavailable: %s", esp_err_to_name(history_result));
+    }
+
     if (esp_lv_adapter_lock(-1) == ESP_OK) {
         create_dashboard();
         history_screen = history_view_create(dash_screen, take_screenshot);
         lean_screen = lean_view_create(lean_gesture_event, lean_cal_event);
+        boot_summary_show(dash_screen);
         lv_timer_create(can_ui_update, 100, NULL);
         lv_timer_create(clock_ui_update, 1000, NULL);
         create_notices();
@@ -1270,13 +1280,6 @@ void app_main(void)
     esp_err_t button_result = di_button_start();
     if (button_result != ESP_OK) {
         ESP_LOGE(TAG, "DI0 button unavailable: %s", esp_err_to_name(button_result));
-    }
-
-    /* Past days' distance / riding time (own NVS partition); before the
-       trip odometer, which records each day as it closes. */
-    esp_err_t history_result = ride_history_start();
-    if (history_result != ESP_OK) {
-        ESP_LOGE(TAG, "Ride history unavailable: %s", esp_err_to_name(history_result));
     }
 
     /* A firmware written from the SD card is kept once it has run a while. */
