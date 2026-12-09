@@ -79,8 +79,8 @@ static int s_shape_count;
 static lv_obj_t *s_peak_line[2];             /* [0] left, [1] right */
 static lv_point_precise_t s_peak_pts[2][2];
 static float s_peak_deg[2] = {0.0f, 0.0f};
-static lv_obj_t *s_peak_label[2];           /* last corner's peak */
-static lv_obj_t *s_peak_caption[2];         /* "LAST L" / "LAST R" */
+static lv_obj_t *s_peak_label[2];           /* largest corner's peak */
+static lv_obj_t *s_peak_caption[2];         /* "MAX L" / "MAX R" */
 static lv_obj_t *s_peak_context[2];         /* speed, RPM, gear at the peak */
 
 static lv_obj_t *s_rpm_segments[RPM_SEGMENTS];
@@ -299,7 +299,7 @@ static void apply_peak(int side, float magnitude)
     lv_obj_set_hidden(s_peak_line[side], !show);
 }
 
-/* ---- Last corner per side ---- */
+/* ---- Largest corner per side ---- */
 #define CORNER_BOX_Y   165
 #define CORNER_BOX_W   180
 #define CORNER_BOX_H   160
@@ -347,7 +347,7 @@ static void create_corners(lv_obj_t *screen)
                                   CORNER_BOX_W, CORNER_BOX_H, 0x0D1620, 8);
         lv_obj_set_style_border_color(box, lv_color_hex(C_BAR_OFF), LV_PART_MAIN);
         lv_obj_set_style_border_width(box, 1, LV_PART_MAIN);
-        s_corner_empty[side] = make_text(screen, side == 0 ? "LAST CORNER L" : "LAST CORNER R",
+        s_corner_empty[side] = make_text(screen, side == 0 ? "MAX CORNER L" : "MAX CORNER R",
                                          CORNER_BOX_X[side],
                                          CORNER_BOX_Y + CORNER_BOX_H / 2 - 10,
                                          CORNER_BOX_W, 20, &lv_font_dinish_semibold_16,
@@ -390,7 +390,7 @@ static void corner_numbers(int side, const imu_corner_t *c)
         snprintf(context, sizeof(context), "%s\n%s\n%s", speed, engine, gear_text);
     }
     lv_label_set_text(s_peak_label[side], value);
-    lv_label_set_text(s_peak_caption[side], c == NULL ? "" : side == 0 ? "LAST L" : "LAST R");
+    lv_label_set_text(s_peak_caption[side], c == NULL ? "" : side == 0 ? "MAX L" : "MAX R");
     lv_label_set_text(s_peak_context[side], context);
 }
 
@@ -684,7 +684,7 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
 
     create_peak_markers(screen);
 
-    /* Last corner either side of the bike: its line in a box, its peak
+    /* Largest corner either side of the bike: its line in a box, its peak
        below level with the silencer, speed / RPM / gear outside that;
        created before the outline so the bike draws over them. */
     create_corners(screen);

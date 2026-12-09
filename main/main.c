@@ -875,7 +875,7 @@ static void can_ui_update(lv_timer_t *timer)
         imu_lean_get(&imu);
         lean_view_set(imu.valid, imu.lean_deg);
         lean_view_set_peaks(imu.peak_left, imu.peak_right);
-        /* Last corners: copied and redrawn only when one has changed. */
+        /* Largest corners: copied and redrawn only when one has changed. */
         static uint32_t corner_seq[2];
         static imu_corner_t corner;   /* ~1 KB: not on the stack */
         for (int side = 0; side < 2; side++) {

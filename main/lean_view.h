@@ -27,8 +27,8 @@ void lean_view_set(bool valid, float deg);
    magnitudes in degrees, below 3 hides that side. */
 void lean_view_set_peaks(float left_deg, float right_deg);
 
-/* Last corner to side 0 = left / 1 = right: its line (start heading up,
-   coloured by lean) in a box above, its peak as "LAST L/R" with speed,
+/* Largest corner to side 0 = left / 1 = right: its line (start heading
+   up, coloured by lean) in a box above, its peak as "MAX L/R" with speed,
    RPM and gear beside it. NULL or !valid clears that side. */
 void lean_view_set_corner(int side, const imu_corner_t *corner);
 

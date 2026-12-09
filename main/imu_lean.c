@@ -215,7 +215,7 @@ static void track_update(float yaw_dps, float dt, float kmh, float lean)
     }
 }
 
-/* ---- Last corner per side, for the lean screen (IMU task, except the
+/* ---- Largest corner per side, for the lean screen (IMU task, except the
         published copies). ---- */
 #define CORNER_PRE  8    /* points (1.6 s) before the start */
 #define CORNER_POST 8    /* points (1.6 s) after the end */
@@ -230,12 +230,15 @@ static corner_cap_t s_corner_cap[2];
 static imu_corner_t s_corner[2];
 static uint32_t s_corner_seq[2];
 
+/* Keeps the finished corner if it beats the side's largest so far. */
 static void corner_publish(int side)
 {
     portENTER_CRITICAL(&s_lock);
-    s_corner[side] = s_corner_cap[side].c;
-    s_corner[side].valid = true;
-    s_corner_seq[side]++;
+    if (!s_corner[side].valid || s_corner_cap[side].c.deg > s_corner[side].deg) {
+        s_corner[side] = s_corner_cap[side].c;
+        s_corner[side].valid = true;
+        s_corner_seq[side]++;
+    }
     portEXIT_CRITICAL(&s_lock);
 }
 
