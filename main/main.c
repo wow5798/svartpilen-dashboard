@@ -22,6 +22,7 @@
 #include "lean_view.h"
 #include "sys_diag.h"
 #include "ride_history.h"
+#include "settings_view.h"
 #include "sd_card.h"
 #include "trip_odometer.h"
 #include "esp_lv_adapter.h"
@@ -128,6 +129,7 @@ static uint32_t fuel_press_ms;
 static lv_obj_t *dash_screen;
 static lv_obj_t *history_screen;
 static lv_obj_t *lean_screen;
+static lv_obj_t *settings_screen;
 static lv_obj_t *rpm_value;
 static int rpm_lit_count = -1;
 
@@ -1269,6 +1271,8 @@ void app_main(void)
         create_dashboard();
         history_screen = history_view_create(dash_screen, take_screenshot);
         lean_screen = lean_view_create(lean_gesture_event, lean_cal_event);
+        settings_screen = settings_view_create(history_screen, take_screenshot);
+        history_view_set_forward(settings_screen);
         boot_summary_show(dash_screen);
         lv_timer_create(can_ui_update, 100, NULL);
         lv_timer_create(clock_ui_update, 1000, NULL);
