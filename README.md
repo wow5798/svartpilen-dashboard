@@ -3,6 +3,8 @@
 Husqvarna Svartpilen 701（2019年式）用のサブメーター。
 Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUから取った情報を表示する。
 
+![メイン画面](docs/images/IMG_1458.JPG)
+
 | 項目 | 内容 |
 |---|---|
 | ボード | Waveshare ESP32-S3-Touch-LCD-4.3B（B版）。ESP32-S3、PSRAM 8 MB、Flash 16 MB |
@@ -51,6 +53,8 @@ Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUか
 
 ### リーン角画面（メインから右スワイプ）
 
+![リーン角画面](docs/images/IMG_1456.JPG)
+
 - バイクの正面図のワイヤーフレームが、リーン角に合わせて傾く。
 - 左上にRPMバーとギア、右上に車速、下に左右の最大角（MAX）を大きく表示する。
 - 最大角は10 km/h以上で0.2秒以上続いた角度だけ記録する（段差で一瞬はね上がった値は残さない）。その時の車速・RPM・ギアも表示する。
@@ -63,6 +67,8 @@ Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUか
 ### RIDE HISTORY（メインから左スワイプ）
 
 1日1行の走行履歴。1ページ9行で、先頭の行が今日（日付がオレンジ）。
+
+![RIDE HISTORY](docs/images/IMG_1455.JPG)
 
 | 列 | 内容 |
 |---|---|
@@ -87,6 +93,8 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
   - その日の最大角を更新するたびに取り直し、更新から10秒後に確定する。保存は新しい30日分（`history` パーティションの `tracks`）。月の行には無い。
 - 行を長押しすると削除の確認が出る。過去の日は削除、今日の行は今日の記録を0に戻す。
 - 距離が100 m未満（0.0 km）の日は記録しない。
+
+![RIDE HISTORYの詳細](docs/images/IMG_1454.JPG)
 
 ## ハードウェア
 
