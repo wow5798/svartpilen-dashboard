@@ -35,6 +35,7 @@ static const ble_uuid128_t UUID_QRY_RSP = GP_UUID(0x77);
 
 #define NVS_NAMESPACE "gopro"
 #define NVS_KEY_ADDR  "addr"
+#define NVS_KEY_MODE  "mode"
 
 #define TICK_MS          1000
 #define KEEPALIVE_TICKS  3      /* Open GoPro: keep-alive every 3 s */
@@ -71,6 +72,14 @@ static bool s_ready;                /* notifications enabled */
 static bool s_rec_checked;          /* recording state asked */
 static bool s_recorded;             /* recording (already, or started) */
 static atomic_int s_state;          /* ble_gopro_state_t, for the screen */
+static atomic_int s_mode_sel = -1;  /* settings-screen mode, -1 = none */
+static atomic_bool s_mode_dirty;    /* selection changed: apply it again */
+static bool s_mode_applied;         /* mode written on this connection */
+static int s_mode_step;             /* next setting of the mode to write */
+static bool s_mode_alt;             /* current step uses its fallback */
+static bool s_set_inflight;         /* a setting write waits for its reply */
+static uint8_t s_set_id;            /* ... its setting id */
+static int s_set_ticks;             /* ... ticks since it was sent */
 static bool s_encoding;             /* last polled recording state */
 static bool s_preset_done;
 static bool s_time_done;            /* this connection */
@@ -88,6 +97,50 @@ static struct ble_npl_callout s_scan_co;
 static int gap_event(struct ble_gap_event *event, void *arg);
 static void start_scan(void);
 static void run_next(void);
+
+/* ---- shooting modes ---- */
+
+/* Setting ids and values (Open GoPro spec): profiles 184 (Standard = 0,
+   HDR = 1), aspect ratio 108 (16:9 = 1), resolution 2 (1080 = 9, 4K = 1,
+   5.3K = 100), fps 3 (240 = 0, 120 = 1, 60 = 5, 30 = 8), lens 121
+   (Wide = 0, SuperView = 3), HyperSmooth 135 (AutoBoost = 4). Profiles
+   is written first so the explicit settings after it win. SuperView is
+   not offered at the high frame rates: where a mode has a fallback, the
+   Wide value is sent when the camera rejects SuperView. */
+typedef struct {
+    uint8_t id;
+    uint8_t value;
+    int8_t alt;   /* fallback value on rejection, -1 = none */
+} set_step_t;
+
+#define MODE_STEPS 6
+static const set_step_t MODE_TABLE[GOPRO_MODE_COUNT][MODE_STEPS] = {
+    /* 30 fps: HDR, 5.3K, SuperView */
+    { { 184, 1, -1 }, { 108, 1, -1 }, { 2, 100, -1 }, { 3, 8, -1 },
+      { 121, 3, -1 }, { 135, 4, -1 } },
+    /* 60 fps: HDR, 4K, SuperView, else Wide */
+    { { 184, 1, -1 }, { 108, 1, -1 }, { 2, 1, -1 }, { 3, 5, -1 },
+      { 121, 3, 0 }, { 135, 4, -1 } },
+    /* 120 fps: standard, 4K, SuperView, else Wide */
+    { { 184, 0, -1 }, { 108, 1, -1 }, { 2, 1, -1 }, { 3, 1, -1 },
+      { 121, 3, 0 }, { 135, 4, -1 } },
+    /* 240 fps: standard, 1080, SuperView, else Wide */
+    { { 184, 0, -1 }, { 108, 1, -1 }, { 2, 9, -1 }, { 3, 0, -1 },
+      { 121, 3, 0 }, { 135, 4, -1 } },
+};
+
+static void load_mode(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    uint8_t mode = 0;
+    if (nvs_get_u8(h, NVS_KEY_MODE, &mode) == ESP_OK && mode < GOPRO_MODE_COUNT) {
+        atomic_store(&s_mode_sel, (int)mode);
+    }
+    nvs_close(h);
+}
 
 /* ---- remembered camera ---- */
 
@@ -216,6 +269,71 @@ static void send_keepalive(void)
                          (void *)(uintptr_t)0x5B);
 }
 
+static void mode_step_advance(bool ok)
+{
+    const int sel = atomic_load(&s_mode_sel);
+    if (sel < 0 || sel >= GOPRO_MODE_COUNT) {
+        s_mode_applied = true;
+        return;
+    }
+    const set_step_t *step = &MODE_TABLE[sel][s_mode_step];
+    if (!ok && step->alt >= 0 && !s_mode_alt) {
+        s_mode_alt = true;   /* retry this step with the fallback value */
+        return;
+    }
+    if (!ok) {
+        ESP_LOGW(TAG, "Mode setting %u not applied", step->id);
+    }
+    s_mode_step++;
+    s_mode_alt = false;
+    if (s_mode_step >= MODE_STEPS) {
+        s_mode_applied = true;
+        ESP_LOGI(TAG, "Mode %d applied", sel);
+    }
+}
+
+static void send_setting(uint8_t id, uint8_t value)
+{
+    const uint8_t packet[] = { 3, id, 1, value };
+    const int rc = ble_gattc_write_flat(s_conn, s_set.val, packet,
+                                        sizeof(packet), on_write,
+                                        (void *)(uintptr_t)id);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Setting %u not sent: rc=%d", id, rc);
+        mode_step_advance(false);
+        return;
+    }
+    s_set_inflight = true;
+    s_set_id = id;
+    s_set_ticks = 0;
+}
+
+/* Writes the selected mode's settings, one per response. Only while the
+   camera is idle: settings are never sent to a recording camera. */
+static void mode_drive(void)
+{
+    const int sel = atomic_load(&s_mode_sel);
+    if (!s_ready || sel < 0 || s_mode_applied || !s_rec_checked ||
+        s_recorded || s_pending != 0 || s_set_inflight) {
+        return;
+    }
+    const set_step_t *step = &MODE_TABLE[sel][s_mode_step];
+    send_setting(step->id, s_mode_alt ? (uint8_t)step->alt : step->value);
+}
+
+static void on_set_response(const uint8_t *v, uint16_t len)
+{
+    /* Settings response: length, setting id, status. */
+    if (len < 3 || (v[0] & 0xE0) != 0 || !s_set_inflight || v[1] != s_set_id) {
+        return;
+    }
+    s_set_inflight = false;
+    if (v[2] != 0) {
+        ESP_LOGW(TAG, "Setting %u: status %u", v[1], v[2]);
+    }
+    mode_step_advance(v[2] == 0);
+}
+
 /* A step failed (error status or no response): retry on the next tick
    unless it ran out of tries. */
 static void step_failed(uint8_t id)
@@ -298,6 +416,8 @@ static void run_next(void)
         return;   /* waiting for the clock; tick() calls again */
     } else if (!s_preset_done) {
         send_preset_video();
+    } else if (atomic_load(&s_mode_sel) >= 0 && !s_mode_applied) {
+        return;   /* mode_drive() writes the mode before recording starts */
     } else {
         send_shutter_on();
     }
@@ -315,7 +435,7 @@ static void tick(struct ble_npl_event *ev)
         ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
         return;
     }
-    if (s_ready && s_tick % KEEPALIVE_TICKS == 0) {
+    if (s_ready && !s_set_inflight && s_tick % KEEPALIVE_TICKS == 0) {
         send_keepalive();
         /* Poll the recording state for the screen once the start steps
            are done (it never restarts a recording by itself). */
@@ -332,6 +452,17 @@ static void tick(struct ble_npl_event *ev)
         s_pending = 0;
         step_failed(id);
     }
+    if (s_set_inflight && ++s_set_ticks >= RSP_TIMEOUT_TICKS) {
+        ESP_LOGW(TAG, "Setting %u: no response", s_set_id);
+        s_set_inflight = false;
+        mode_step_advance(false);
+    }
+    if (atomic_exchange(&s_mode_dirty, false)) {
+        s_mode_applied = false;
+        s_mode_step = 0;
+        s_mode_alt = false;
+    }
+    mode_drive();
     run_next();
     ble_npl_callout_reset(&s_tick_co, ble_npl_time_ms_to_ticks32(TICK_MS));
 }
@@ -509,6 +640,10 @@ static void reset_link(void)
     s_time_tries = 0;
     s_pending = 0;
     s_tick = 0;
+    s_mode_applied = false;
+    s_mode_step = 0;
+    s_mode_alt = false;
+    s_set_inflight = false;
 }
 
 static void scan_later(int ms)
@@ -643,14 +778,19 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_NOTIFY_RX:
-        if ((event->notify_rx.attr_handle == s_cmd_rsp.val ||
-             event->notify_rx.attr_handle == s_qry_rsp.val) &&
-            event->notify_rx.om != NULL) {
+        if (event->notify_rx.om != NULL &&
+            (event->notify_rx.attr_handle == s_cmd_rsp.val ||
+             event->notify_rx.attr_handle == s_qry_rsp.val ||
+             event->notify_rx.attr_handle == s_set_rsp.val)) {
             uint8_t v[16];
             uint16_t len = 0;
             ble_hs_mbuf_to_flat(event->notify_rx.om, v, sizeof(v), &len);
             ESP_LOG_BUFFER_HEX_LEVEL(TAG, v, len, ESP_LOG_DEBUG);
-            on_response(v, len);
+            if (event->notify_rx.attr_handle == s_set_rsp.val) {
+                on_set_response(v, len);
+            } else {
+                on_response(v, len);
+            }
         }
         return 0;
 
@@ -681,6 +821,7 @@ void ble_gopro_on_sync(uint8_t own_addr_type)
         ble_npl_callout_init(&s_tick_co, nimble_port_get_dflt_eventq(), tick, NULL);
         ble_npl_callout_init(&s_scan_co, nimble_port_get_dflt_eventq(), scan_event, NULL);
         load_saved();
+        load_mode();
         ESP_LOGI(TAG, "Looking for %s GoPro", s_have_saved ? "the remembered" : "a new");
     }
     s_connecting = false;
@@ -690,4 +831,49 @@ void ble_gopro_on_sync(uint8_t own_addr_type)
 ble_gopro_state_t ble_gopro_state(void)
 {
     return (ble_gopro_state_t)atomic_load(&s_state);
+}
+
+int ble_gopro_mode(void)
+{
+    return atomic_load(&s_mode_sel);
+}
+
+void ble_gopro_set_mode(int mode)
+{
+    if (mode < 0 || mode >= GOPRO_MODE_COUNT) {
+        return;
+    }
+    atomic_store(&s_mode_sel, mode);
+    atomic_store(&s_mode_dirty, true);
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_set_u8(h, NVS_KEY_MODE, (uint8_t)mode);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "Mode %d selected", mode);
+}
+
+bool ble_gopro_forget(void)
+{
+    if (!s_have_saved) {
+        return false;
+    }
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
+        nvs_erase_key(h, NVS_KEY_ADDR);
+        nvs_commit(h);
+        nvs_close(h);
+    }
+    ble_store_util_delete_peer(&s_saved);
+    s_have_saved = false;
+    memset(&s_saved, 0, sizeof(s_saved));
+    ESP_LOGI(TAG, "Camera forgotten; the next GoPro found pairs as new");
+    if (s_conn != BLE_HS_CONN_HANDLE_NONE) {
+        ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+    } else if (!s_connecting) {
+        ble_gap_disc_cancel();
+        scan_later(500);
+    }
+    return true;
 }

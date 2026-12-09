@@ -31,3 +31,18 @@ ble_gopro_state_t ble_gopro_state(void);
 
 /* Called from ble_time.c's sync callback (NimBLE host task). */
 void ble_gopro_on_sync(uint8_t own_addr_type);
+
+/* Forgets the remembered camera: erases its stored address, deletes the
+   bond, disconnects it if connected and resumes scanning, so the next
+   GoPro found pairs as a new camera. Returns false when no camera was
+   remembered. Called from the settings screen (LVGL task). */
+bool ble_gopro_forget(void);
+
+/* Shooting modes (settings screen). The selected mode's settings are
+   written to the camera on every connection, after the video preset
+   group is loaded and before recording starts; while the camera is
+   recording nothing is changed, so a mode chosen then applies at the
+   next connection. The selection is kept in NVS. */
+#define GOPRO_MODE_COUNT 4
+int ble_gopro_mode(void);            /* selected mode 0..3, -1 = none */
+void ble_gopro_set_mode(int mode);   /* 0..GOPRO_MODE_COUNT-1 */
