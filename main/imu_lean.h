@@ -72,8 +72,35 @@ void imu_lean_set_track_floor(float left_deg, float right_deg);
    Returns false when none is ready; a ready one is handed out once. */
 bool imu_lean_take_track(int side, ride_track_t *track, float *peak_deg);
 
+/* The last finished corner to one side, for the lean screen: from 1.6 s
+   before the lean passed IMU_CORNER_START_DEG to 1.6 s after it fell
+   below IMU_CORNER_END_DEG (at most IMU_CORNER_POINTS points, 5 Hz),
+   with its held peak (as the MAX values) and speed / RPM / gear there. */
+#define IMU_CORNER_POINTS    160
+#define IMU_CORNER_HZ        5
+#define IMU_CORNER_START_DEG 15.0f
+#define IMU_CORNER_END_DEG   5.0f
+
+typedef struct {
+    bool valid;
+    float deg;              /* held peak, deg (>= IMU_CORNER_START_DEG) */
+    float kmh;              /* at the peak; < 0 = unknown */
+    uint16_t rpm;           /* 0 = engine off / no data */
+    int8_t gear;            /* 0 = N, 1..6, -1 = unknown */
+    uint16_t count;         /* points */
+    uint16_t peak_index;
+    float heading[IMU_CORNER_POINTS];   /* deg, integrated yaw, + = left */
+    uint8_t kmh_pts[IMU_CORNER_POINTS];
+    int8_t lean[IMU_CORNER_POINTS];     /* deg, + = right */
+} imu_corner_t;
+
+/* Copies the last corner of side 0 = left, 1 = right into out when its
+   sequence number differs from known_seq; returns the current one (0 =
+   none yet). A reset clears it (valid = false, new number). */
+uint32_t imu_lean_get_corner(int side, imu_corner_t *out, uint32_t known_seq);
+
 /* Requests a calibration step; it averages about 1 s of samples. */
 void imu_lean_calibrate(imu_cal_step_t step);
 
-/* Clears the left/right peak lean. */
+/* Clears the left/right peak lean and the last corners. */
 void imu_lean_reset_peaks(void);

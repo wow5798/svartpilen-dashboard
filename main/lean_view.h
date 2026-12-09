@@ -4,6 +4,7 @@
 
 #include <stdbool.h>
 
+#include "imu_lean.h"
 #include "lvgl.h"
 
 /*
@@ -22,14 +23,14 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb);
    shows the bike upright without the pointer. Clamped to +/-60. */
 void lean_view_set(bool valid, float deg);
 
-/* Peak lean: grey pointer on the scale and "MAX L/R" labels; magnitudes
-   in degrees, below 3 hides that side. */
+/* Peak lean since boot / MAX RESET: grey pointers on the scale;
+   magnitudes in degrees, below 3 hides that side. */
 void lean_view_set_peaks(float left_deg, float right_deg);
 
-/* Speed (km/h, < 0 = unknown), RPM (0 = none) and gear (0 = N, 1..6,
-   < 0 = unknown) when each peak was set, shown above the peak numbers. */
-void lean_view_set_peak_context(float left_kmh, uint16_t left_rpm, int left_gear,
-                                float right_kmh, uint16_t right_rpm, int right_gear);
+/* Last corner to side 0 = left / 1 = right: its line (start heading up,
+   coloured by lean) in a box above, its peak as "LAST L/R" with speed,
+   RPM and gear beside it. NULL or !valid clears that side. */
+void lean_view_set_corner(int side, const imu_corner_t *corner);
 
 /* RPM bar and gear (0 = N, 1..6) top left, speed (km/h) under the
    buttons top right; invalid values show an empty bar / "-" / "--". */

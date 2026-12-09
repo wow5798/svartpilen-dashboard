@@ -79,9 +79,9 @@ static int s_shape_count;
 static lv_obj_t *s_peak_line[2];             /* [0] left, [1] right */
 static lv_point_precise_t s_peak_pts[2][2];
 static float s_peak_deg[2] = {0.0f, 0.0f};
-static lv_obj_t *s_peak_label[2];           /* big number */
-static lv_obj_t *s_peak_caption[2];         /* "MAX L" / "MAX R" */
-static lv_obj_t *s_peak_context[2];         /* speed and RPM at the peak */
+static lv_obj_t *s_peak_label[2];           /* last corner's peak */
+static lv_obj_t *s_peak_caption[2];         /* "LAST L" / "LAST R" */
+static lv_obj_t *s_peak_context[2];         /* speed, RPM, gear at the peak */
 
 static lv_obj_t *s_rpm_segments[RPM_SEGMENTS];
 static int s_rpm_lit = -1;
@@ -299,44 +299,166 @@ static void apply_peak(int side, float magnitude)
     lv_obj_set_hidden(s_peak_line[side], !show);
 }
 
-void lean_view_set_peak_context(float left_kmh, uint16_t left_rpm, int left_gear,
-                                float right_kmh, uint16_t right_rpm, int right_gear)
+/* ---- Last corner per side ---- */
+#define CORNER_BOX_Y   165
+#define CORNER_BOX_W   180
+#define CORNER_BOX_H   160
+#define CORNER_PAD     14
+#define CORNER_RUNS    24     /* colour runs per side; the rest joins the last */
+static const int CORNER_BOX_X[2] = {110, 510};
+static lv_obj_t *s_corner_run[2][CORNER_RUNS];
+static lv_obj_t *s_corner_start[2];
+static lv_obj_t *s_corner_peak[2];
+static lv_point_precise_t s_corner_pts[2][IMU_CORNER_POINTS];
+
+static uint32_t lean_color(int deg)
 {
-    const float kmh[2] = {left_kmh, right_kmh};
-    const uint16_t rpm[2] = {left_rpm, right_rpm};
-    const int gear[2] = {left_gear, right_gear};
+    deg = deg < 0 ? -deg : deg;
+    return deg >= 40 ? C_RED : deg >= 30 ? C_ORANGE : deg >= 20 ? C_YELLOW
+         : deg >= 10 ? C_GREEN : C_PEAK;
+}
+
+static lv_obj_t *make_rect(lv_obj_t *parent, int x, int y, int w, int h,
+                           uint32_t color, int radius);
+
+static lv_obj_t *make_dot(lv_obj_t *parent, int size, uint32_t color)
+{
+    lv_obj_t *dot = make_rect(parent, 0, 0, size, size, color, LV_RADIUS_CIRCLE);
+    lv_obj_set_hidden(dot, true);
+    return dot;
+}
+
+static void place_dot(lv_obj_t *dot, float x, float y)
+{
+    const int32_t size = lv_obj_get_width(dot);
+    lv_obj_set_pos(dot, (int32_t)lroundf(x) - size / 2, (int32_t)lroundf(y) - size / 2);
+    lv_obj_set_hidden(dot, false);
+}
+
+/* Boxes, lines and dots; before the bike outline so it draws over them. */
+static void create_corners(lv_obj_t *screen)
+{
     for (int side = 0; side < 2; side++) {
-        if (s_peak_context[side] == NULL) {
-            continue;
+        lv_obj_t *box = make_rect(screen, CORNER_BOX_X[side], CORNER_BOX_Y,
+                                  CORNER_BOX_W, CORNER_BOX_H, 0x0D1620, 8);
+        lv_obj_set_style_border_color(box, lv_color_hex(C_BAR_OFF), LV_PART_MAIN);
+        lv_obj_set_style_border_width(box, 1, LV_PART_MAIN);
+        for (int i = 0; i < CORNER_RUNS; i++) {
+            s_corner_run[side][i] = make_line(screen, C_PEAK, 4);
+            lv_obj_set_hidden(s_corner_run[side][i], true);
         }
-        char text[64] = "";
-        if (s_peak_deg[side] > 0.0f) {   /* only with a shown peak */
-            char speed[16];
-            if (kmh[side] >= 0.0f) {
-                snprintf(speed, sizeof(speed), "%d km/h", (int)lroundf(kmh[side]));
-            } else {
-                snprintf(speed, sizeof(speed), "-- km/h");
-            }
-            char engine[16];
-            if (rpm[side] > 0) {
-                snprintf(engine, sizeof(engine), "%u rpm", (unsigned int)rpm[side]);
-            } else {
-                snprintf(engine, sizeof(engine), "-- rpm");
-            }
-            char gear_text[24];
-            if (gear[side] == 0) {
-                snprintf(gear_text, sizeof(gear_text), "GEAR N");
-            } else if (gear[side] > 0) {
-                snprintf(gear_text, sizeof(gear_text), "GEAR %d", gear[side]);
-            } else {
-                snprintf(gear_text, sizeof(gear_text), "GEAR -");
-            }
-            snprintf(text, sizeof(text), "%s\n%s\n%s", speed, engine, gear_text);
+        s_corner_start[side] = make_dot(screen, 8, C_TEXT);
+        s_corner_peak[side] = make_dot(screen, 12, C_TEXT);
+    }
+}
+
+static void corner_numbers(int side, const imu_corner_t *c)
+{
+    char value[16] = "";
+    char context[64] = "";
+    if (c != NULL) {
+        snprintf(value, sizeof(value), "%d°", (int)lroundf(c->deg));
+        char speed[16];
+        if (c->kmh >= 0.0f) {
+            snprintf(speed, sizeof(speed), "%d km/h", (int)lroundf(c->kmh));
+        } else {
+            snprintf(speed, sizeof(speed), "-- km/h");
         }
-        if (strcmp(lv_label_get_text(s_peak_context[side]), text) != 0) {
-            lv_label_set_text(s_peak_context[side], text);
+        char engine[16];
+        if (c->rpm > 0) {
+            snprintf(engine, sizeof(engine), "%u rpm", (unsigned int)c->rpm);
+        } else {
+            snprintf(engine, sizeof(engine), "-- rpm");
+        }
+        char gear_text[24];
+        if (c->gear == 0) {
+            snprintf(gear_text, sizeof(gear_text), "GEAR N");
+        } else if (c->gear > 0) {
+            snprintf(gear_text, sizeof(gear_text), "GEAR %d", c->gear);
+        } else {
+            snprintf(gear_text, sizeof(gear_text), "GEAR -");
+        }
+        snprintf(context, sizeof(context), "%s\n%s\n%s", speed, engine, gear_text);
+    }
+    lv_label_set_text(s_peak_label[side], value);
+    lv_label_set_text(s_peak_caption[side], c == NULL ? "" : side == 0 ? "LAST L" : "LAST R");
+    lv_label_set_text(s_peak_context[side], context);
+}
+
+void lean_view_set_corner(int side, const imu_corner_t *corner)
+{
+    if (side < 0 || side > 1 || s_corner_start[side] == NULL) {
+        return;
+    }
+    const imu_corner_t *c = corner != NULL && corner->valid && corner->count >= 2
+                            ? corner : NULL;
+    corner_numbers(side, c);
+    for (int i = 0; i < CORNER_RUNS; i++) {
+        lv_obj_set_hidden(s_corner_run[side][i], true);
+    }
+    lv_obj_set_hidden(s_corner_start[side], true);
+    lv_obj_set_hidden(s_corner_peak[side], true);
+    if (c == NULL) {
+        return;
+    }
+
+    /* Dead reckoning in metres, start heading up (+y), left turn = CCW. */
+    lv_point_precise_t *pts = s_corner_pts[side];
+    float x = 0.0f, y = 0.0f, path_m = 0.0f;
+    float min_x = 0.0f, max_x = 0.0f, min_y = 0.0f, max_y = 0.0f;
+    static float px[IMU_CORNER_POINTS];
+    static float py[IMU_CORNER_POINTS];
+    px[0] = py[0] = 0.0f;
+    for (int i = 1; i < c->count; i++) {
+        const float mid = ((c->heading[i - 1] + c->heading[i]) / 2.0f - c->heading[0]) *
+                          (float)M_PI / 180.0f;
+        const float dist = c->kmh_pts[i - 1] / 3.6f / IMU_CORNER_HZ;
+        path_m += dist;
+        x -= sinf(mid) * dist;
+        y += cosf(mid) * dist;
+        px[i] = x;
+        py[i] = y;
+        min_x = fminf(min_x, x);
+        max_x = fmaxf(max_x, x);
+        min_y = fminf(min_y, y);
+        max_y = fmaxf(max_y, y);
+    }
+    if (path_m < 5.0f) {
+        return;   /* numbers only */
+    }
+    const float w = fmaxf(max_x - min_x, 1.0f);
+    const float h = fmaxf(max_y - min_y, 1.0f);
+    float scale = fminf((CORNER_BOX_W - 2 * CORNER_PAD) / w,
+                        (CORNER_BOX_H - 2 * CORNER_PAD) / h);
+    scale = fminf(scale, 20.0f);   /* px per metre */
+    const float cx = CORNER_BOX_X[side] + CORNER_BOX_W / 2.0f - (min_x + max_x) / 2.0f * scale;
+    const float cy = CORNER_BOX_Y + CORNER_BOX_H / 2.0f + (min_y + max_y) / 2.0f * scale;
+    for (int i = 0; i < c->count; i++) {
+        pts[i].x = (lv_value_precise_t)(cx + px[i] * scale);
+        pts[i].y = (lv_value_precise_t)(cy - py[i] * scale);
+    }
+
+    /* One line per run of the same colour (a point's colour = the lean
+       on arriving there); runs share their end points. */
+    int run = 0;
+    int run_start = 0;
+    uint32_t run_color = lean_color(c->lean[1]);
+    for (int i = 2; i <= c->count; i++) {
+        const bool end = i == c->count;
+        const uint32_t color = end ? 0 : lean_color(c->lean[i]);
+        if (end || (color != run_color && run < CORNER_RUNS - 1)) {
+            lv_obj_t *line = s_corner_run[side][run];
+            lv_line_set_points(line, &pts[run_start], (uint32_t)(i - run_start));
+            lv_obj_set_style_line_color(line, lv_color_hex(run_color), LV_PART_MAIN);
+            lv_obj_set_hidden(line, false);
+            run++;
+            run_start = i - 1;
+            run_color = color;
         }
     }
+    place_dot(s_corner_start[side], pts[0].x, pts[0].y);
+    const int pk = c->peak_index < c->count ? c->peak_index : 0;
+    place_dot(s_corner_peak[side], pts[pk].x, pts[pk].y);
 }
 
 void lean_view_set_peaks(float left_deg, float right_deg)
@@ -353,15 +475,6 @@ void lean_view_set_peaks(float left_deg, float right_deg)
         }
         s_peak_deg[side] = magnitude;
         apply_peak(side, magnitude);
-        if (s_peak_label[side] != NULL) {
-            char text[16] = "";
-            if (magnitude > 0.0f) {
-                snprintf(text, sizeof(text), "%d°", (int)lroundf(magnitude));
-            }
-            lv_label_set_text(s_peak_label[side], text);
-            lv_label_set_text(s_peak_caption[side],
-                              magnitude > 0.0f ? (side == 0 ? "MAX L" : "MAX R") : "");
-        }
     }
 }
 
@@ -561,13 +674,14 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
 
     create_peak_markers(screen);
 
-    /* Peak lean numbers either side of the bike, level with the
-       silencer; created before the outline so the bike draws over them. */
-    /* Speed, RPM and gear at the peak, three lines above the caption. */
-    s_peak_context[0] = make_text(screen, "", 30, 257, 210, 72,
-                                  &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_RIGHT);
-    s_peak_context[1] = make_text(screen, "", 560, 257, 210, 72,
-                                  &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    /* Last corner either side of the bike: its line in a box, its peak
+       below level with the silencer, speed / RPM / gear outside that;
+       created before the outline so the bike draws over them. */
+    create_corners(screen);
+    s_peak_context[0] = make_text(screen, "", 16, 362, 96, 66,
+                                  &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_LEFT);
+    s_peak_context[1] = make_text(screen, "", 688, 362, 96, 66,
+                                  &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_RIGHT);
     s_peak_caption[0] = make_text(screen, "", 30, 331, 210, 24,
                                   &lv_font_dinish_semibold_20, C_ORANGE, LV_TEXT_ALIGN_RIGHT);
     s_peak_label[0] = make_text(screen, "", 30, 355, 210, 81,

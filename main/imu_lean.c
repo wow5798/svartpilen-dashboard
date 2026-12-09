@@ -154,6 +154,9 @@ static void finish_capture(int side)
     c->active = false;
 }
 
+static void corner_sample(void);
+static void corner_point(const track_point_t *point);
+
 /* Every sample: integrates the heading; every TRACK_DECIMATE samples adds
    a point to the ring and to running captures. A held peak above the
    floor (and above a running capture's) restarts that side's capture
@@ -161,6 +164,7 @@ static void finish_capture(int side)
 static void track_update(float yaw_dps, float dt, float kmh, float lean)
 {
     s_heading += yaw_dps * dt;
+    corner_sample();
 
     for (int side = 0; side < 2; side++) {
         const float held = s_last_held[side];
@@ -199,6 +203,7 @@ static void track_update(float yaw_dps, float dt, float kmh, float lean)
     if (s_ring_count < TRACK_PRE) {
         s_ring_count++;
     }
+    corner_point(&point);
     for (int side = 0; side < 2; side++) {
         capture_t *c = &s_capture[side];
         if (c->active) {
@@ -206,6 +211,102 @@ static void track_update(float yaw_dps, float dt, float kmh, float lean)
             if (c->count >= RIDE_TRACK_POINTS) {
                 finish_capture(side);
             }
+        }
+    }
+}
+
+/* ---- Last corner per side, for the lean screen (IMU task, except the
+        published copies). ---- */
+#define CORNER_PRE  8    /* points (1.6 s) before the start */
+#define CORNER_POST 8    /* points (1.6 s) after the end */
+
+typedef struct {
+    bool active;
+    int below;           /* points below the end angle so far */
+    imu_corner_t c;
+} corner_cap_t;
+static corner_cap_t s_corner_cap[2];
+/* Published, under s_lock. */
+static imu_corner_t s_corner[2];
+static uint32_t s_corner_seq[2];
+
+static void corner_publish(int side)
+{
+    portENTER_CRITICAL(&s_lock);
+    s_corner[side] = s_corner_cap[side].c;
+    s_corner[side].valid = true;
+    s_corner_seq[side]++;
+    portEXIT_CRITICAL(&s_lock);
+}
+
+uint32_t imu_lean_get_corner(int side, imu_corner_t *out, uint32_t known_seq)
+{
+    portENTER_CRITICAL(&s_lock);
+    const uint32_t seq = s_corner_seq[side];
+    if (seq != known_seq) {
+        *out = s_corner[side];
+    }
+    portEXIT_CRITICAL(&s_lock);
+    return seq;
+}
+
+/* Every sample: follows the held peak of a running corner. */
+static void corner_sample(void)
+{
+    for (int side = 0; side < 2; side++) {
+        corner_cap_t *cap = &s_corner_cap[side];
+        const float held = s_last_held[side];
+        if (cap->active && held > cap->c.deg && cap->c.count > 0) {
+            cap->c.deg = held;
+            cap->c.kmh = s_sample_kmh;
+            cap->c.rpm = s_sample_rpm;
+            cap->c.gear = s_sample_gear;
+            cap->c.peak_index = (uint16_t)(cap->c.count - 1);
+        }
+    }
+}
+
+/* Every point (5 Hz), after it went into the ring: starts, extends and
+   ends the corners. One with a held peak under the start angle (a short
+   flick) is dropped. */
+static void corner_point(const track_point_t *point)
+{
+    for (int side = 0; side < 2; side++) {
+        corner_cap_t *cap = &s_corner_cap[side];
+        const float side_lean = side == 0 ? -point->lean : point->lean;
+        const bool riding = point->kmh >= PEAK_MIN_KMH;
+        if (!cap->active) {
+            if (!riding || side_lean < IMU_CORNER_START_DEG) {
+                continue;
+            }
+            cap->active = true;
+            cap->below = 0;
+            cap->c = (imu_corner_t){.kmh = -1.0f, .gear = -1};
+            const int pre = s_ring_count < CORNER_PRE + 1 ? s_ring_count : CORNER_PRE + 1;
+            for (int i = 0; i < pre; i++) {   /* the newest is this point */
+                const track_point_t *p =
+                    &s_ring[(s_ring_pos - pre + i + 2 * TRACK_PRE) % TRACK_PRE];
+                const int n = cap->c.count++;
+                cap->c.heading[n] = p->heading;
+                cap->c.kmh_pts[n] = (uint8_t)(p->kmh < 0.0f ? 0 : p->kmh > 255.0f ? 255
+                                              : lroundf(p->kmh));
+                cap->c.lean[n] = (int8_t)(p->lean > 90.0f ? 90 : p->lean < -90.0f ? -90
+                                          : lroundf(p->lean));
+            }
+            continue;
+        }
+        const int n = cap->c.count++;
+        cap->c.heading[n] = point->heading;
+        cap->c.kmh_pts[n] = (uint8_t)(point->kmh < 0.0f ? 0 : point->kmh > 255.0f ? 255
+                                      : lroundf(point->kmh));
+        cap->c.lean[n] = (int8_t)(point->lean > 90.0f ? 90 : point->lean < -90.0f ? -90
+                                  : lroundf(point->lean));
+        cap->below = (side_lean < IMU_CORNER_END_DEG || !riding) ? cap->below + 1 : 0;
+        if (cap->below >= CORNER_POST || cap->c.count >= IMU_CORNER_POINTS) {
+            if (cap->c.deg >= IMU_CORNER_START_DEG) {
+                corner_publish(side);
+            }
+            cap->active = false;
         }
     }
 }
@@ -322,6 +423,10 @@ void imu_lean_reset_peaks(void)
     s_view.peak_left_kmh = s_view.peak_right_kmh = -1.0f;
     s_view.peak_left_rpm = s_view.peak_right_rpm = 0;
     s_view.peak_left_gear = s_view.peak_right_gear = -1;
+    for (int side = 0; side < 2; side++) {
+        s_corner[side].valid = false;
+        s_corner_seq[side]++;
+    }
     portEXIT_CRITICAL(&s_lock);
 }
 
