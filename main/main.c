@@ -1035,9 +1035,8 @@ static void set_phone_icon_color(uint32_t color)
 
 /* Notice above the RPM bar (ANCS): an incoming call wins while it rings;
    otherwise the latest LINE message shows until its notification is
-   removed on the iPhone (read in LINE or cleared); otherwise the last
-   finished call stays ("着信") until a newer notice takes
-   the slot.
+   removed on the iPhone (read in LINE or cleared); otherwise a missed
+   call ("着信") shows while its notification is on the iPhone.
    Runs in the LVGL task, called from clock_ui_update. */
 static void notice_ui_update(void)
 {

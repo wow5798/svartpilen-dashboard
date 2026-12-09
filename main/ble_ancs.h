@@ -40,11 +40,11 @@ bool ble_ancs_call_active(char *name, size_t size);
    in esp_log_timestamp() milliseconds. Thread-safe. */
 uint32_t ble_ancs_get_line(char *buf, size_t size, uint32_t *received_ms);
 
-/* Counter for the most recent incoming call that has ended (answered,
-   declined or missed; 0 = none since connect, or the missed-call
-   notification was cleared on the iPhone). Copies the caller name into
-   name and the number fallback (the notification's subtitle, else its
-   message) into alt; either may be "". The record stays until a newer
-   call ends. Thread-safe. */
+/* Counter for the latest missed call, nonzero only while its MissedCall
+   notification is on the iPhone (answered or declined calls leave
+   nothing; 0 also after the notification is cleared or on reconnect).
+   Copies the caller name into name and the number fallback (the
+   notification's subtitle, else its message) into alt; either may be "".
+   Thread-safe. */
 uint32_t ble_ancs_get_last_call(char *name, size_t name_size,
                                 char *alt, size_t alt_size);

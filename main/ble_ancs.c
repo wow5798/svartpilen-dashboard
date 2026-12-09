@@ -90,10 +90,18 @@ static char s_call_alt[CALLER_MAX_LEN];   /* subtitle/message: number fallback *
 static char s_last_call_name[CALLER_MAX_LEN];
 static char s_last_call_alt[CALLER_MAX_LEN];
 static uint32_t s_last_call_seq;
-/* Latest MissedCall notification; its removal on the iPhone clears the
-   last-call record. Only touched in the BLE host task (on_notify). */
+/* Latest MissedCall notification: the last-call record is shown only
+   while it is on the iPhone. Only touched in the BLE host task. */
 static uint32_t s_missed_uid;
 static bool s_missed_valid;
+static uint32_t s_missed_ms;
+/* The call that stopped ringing last, kept briefly so the MissedCall
+   notification that follows can be shown with its caller name. BLE host
+   task only. */
+static char s_ended_name[CALLER_MAX_LEN];
+static char s_ended_alt[CALLER_MAX_LEN];
+static uint32_t s_ended_ms;
+#define CALL_PAIR_MS 5000   /* ringing end <-> MissedCall added */
 static char s_line_text[LINE_TEXT_MAX_LEN];
 static uint32_t s_line_seq;
 static uint32_t s_line_uid;   /* ANCS uid of the LINE message shown */
@@ -225,6 +233,19 @@ static void try_parse_response(void)
                     sizeof(s_call_alt));
         }
         portEXIT_CRITICAL(&s_disp_mux);
+    } else if (s_request_category == CATEGORY_MISSED_CALL) {
+        /* Caller from the MissedCall notification itself when the
+           ringing call did not give one. */
+        portENTER_CRITICAL(&s_disp_mux);
+        if (s_missed_valid && s_request_uid == s_missed_uid &&
+            s_last_call_seq != 0 && s_last_call_name[0] == '\0' &&
+            s_last_call_alt[0] == '\0') {
+            strlcpy(s_last_call_name, title_buf, sizeof(s_last_call_name));
+            strlcpy(s_last_call_alt, sub_buf[0] != '\0' ? sub_buf : msg_buf,
+                    sizeof(s_last_call_alt));
+            s_last_call_seq++;
+        }
+        portEXIT_CRITICAL(&s_disp_mux);
     } else if (strcmp(app_buf, LINE_APP_ID) == 0) {
         char text[LINE_TEXT_MAX_LEN];
         /* Long LINE messages are cut to the notice buffer on purpose. */
@@ -273,13 +294,21 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
                     break;
                 }
             }
+            const uint32_t now = esp_log_timestamp();
             portENTER_CRITICAL(&s_disp_mux);
             if (s_call_ringing && uid == s_call_uid) {
-                /* Keep the finished call as the last-call record
-                   until a newer call ends. */
-                strlcpy(s_last_call_name, s_call_name, sizeof(s_last_call_name));
-                strlcpy(s_last_call_alt, s_call_alt, sizeof(s_last_call_alt));
-                s_last_call_seq++;
+                /* Answered, declined or missed: nothing stays on screen
+                   unless a MissedCall notification follows (or has just
+                   been added; iOS may send the two in either order). */
+                strlcpy(s_ended_name, s_call_name, sizeof(s_ended_name));
+                strlcpy(s_ended_alt, s_call_alt, sizeof(s_ended_alt));
+                s_ended_ms = now;
+                if (s_missed_valid && now - s_missed_ms < CALL_PAIR_MS &&
+                    (s_ended_name[0] != '\0' || s_ended_alt[0] != '\0')) {
+                    strlcpy(s_last_call_name, s_ended_name, sizeof(s_last_call_name));
+                    strlcpy(s_last_call_alt, s_ended_alt, sizeof(s_last_call_alt));
+                    s_last_call_seq++;
+                }
                 s_call_ringing = false;
                 s_call_name[0] = '\0';
                 s_call_alt[0] = '\0';
@@ -319,10 +348,19 @@ void ble_ancs_on_notify(uint16_t conn_handle, uint16_t attr_handle, struct os_mb
             portEXIT_CRITICAL(&s_disp_mux);
         }
         if (ev[2] == CATEGORY_MISSED_CALL) {
-            /* Remember which notification to watch for removal; it is
-               not shown itself. */
+            /* Show the missed call while this notification is on the
+               iPhone, with the caller of the call that just stopped
+               ringing (else from its own attributes, which follow). */
+            const uint32_t now = esp_log_timestamp();
+            const bool paired = s_ended_ms != 0 && now - s_ended_ms < CALL_PAIR_MS;
             s_missed_uid = uid;
             s_missed_valid = true;
+            s_missed_ms = now;
+            portENTER_CRITICAL(&s_disp_mux);
+            strlcpy(s_last_call_name, paired ? s_ended_name : "", sizeof(s_last_call_name));
+            strlcpy(s_last_call_alt, paired ? s_ended_alt : "", sizeof(s_last_call_alt));
+            s_last_call_seq++;
+            portEXIT_CRITICAL(&s_disp_mux);
         }
         if (s_pending_count < PENDING_MAX) {
             s_pending[s_pending_count].uid = uid;
@@ -370,6 +408,7 @@ void ble_ancs_on_disconnect(void)
     s_last_call_alt[0] = '\0';
     s_last_call_seq = 0;
     s_missed_valid = false;
+    s_ended_ms = 0;
     s_line_text[0] = '\0';
     s_line_seq = 0;
     s_line_ms = 0;
