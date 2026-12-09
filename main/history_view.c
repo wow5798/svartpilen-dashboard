@@ -916,8 +916,6 @@ static void make_card(lv_obj_t *parent, int card, int x, const char *title,
     lv_obj_set_size(box, 224, 330);
     lv_obj_set_style_bg_color(box, lv_color_hex(C_BG), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_color(box, lv_color_hex(color), LV_PART_MAIN);
-    lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
     lv_obj_set_style_radius(box, 10, LV_PART_MAIN);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     if (card == CARD_SPEED) {
@@ -977,8 +975,6 @@ static void create_detail(lv_obj_t *screen)
     lv_obj_set_size(box, 752, 440);
     lv_obj_set_style_bg_color(box, lv_color_hex(C_PANEL), LV_PART_MAIN);
     lv_obj_set_style_bg_opa(box, LV_OPA_COVER, LV_PART_MAIN);
-    lv_obj_set_style_border_color(box, lv_color_hex(C_LINE), LV_PART_MAIN);
-    lv_obj_set_style_border_width(box, 2, LV_PART_MAIN);
     lv_obj_set_style_radius(box, 12, LV_PART_MAIN);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_remove_flag(box, LV_OBJ_FLAG_CLICKABLE);   /* taps reach s_detail */
@@ -989,8 +985,6 @@ static void create_detail(lv_obj_t *screen)
     /* Weekday baseline on the date's (DINish 28 / BIZ UDGothic 16). */
     s_detail_wday = make_text(box, "", 180, 28, 40, 20, &lv_font_jp_weekday_16, C_TEXT,
                               LV_TEXT_ALIGN_LEFT);
-    make_text(box, "TAP A LEAN CARD FOR ITS TRACK   /   TAP ELSEWHERE TO CLOSE", 0, 408,
-              752, 22, &lv_font_dinish_semibold_16, C_MUTED, LV_TEXT_ALIGN_CENTER);
 
     static const char *const speed_facts[CARD_FACTS] = {"GEAR", "RPM", "LEAN"};
     static const char *const lean_facts[CARD_FACTS] = {"GEAR", "RPM", "SPEED"};
