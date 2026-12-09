@@ -66,6 +66,7 @@ typedef struct {
 
 static lv_obj_t *s_screen;
 static lv_obj_t *s_back;
+static lv_obj_t *s_forward;   /* left swipe target (settings), or NULL */
 static void (*s_screenshot)(void);
 static row_t s_rows[ROWS];
 static row_t s_month;
@@ -413,6 +414,10 @@ static void gesture_event(lv_event_t *event)
     const lv_dir_t dir = lv_indev_get_gesture_dir(lv_indev_active());
     if (dir == LV_DIR_RIGHT && s_back != NULL) {
         lv_screen_load(s_back);
+        return;
+    }
+    if (dir == LV_DIR_LEFT && s_forward != NULL) {
+        lv_screen_load(s_forward);
         return;
     }
     if (dir == LV_DIR_TOP) {
@@ -1002,6 +1007,11 @@ static void screen_loaded_event(lv_event_t *event)
     lv_obj_add_flag(s_track, LV_OBJ_FLAG_HIDDEN);
     close_confirm();
     refresh();
+}
+
+void history_view_set_forward(lv_obj_t *screen)
+{
+    s_forward = screen;
 }
 
 lv_obj_t *history_view_create(lv_obj_t *back_screen, void (*screenshot)(void))

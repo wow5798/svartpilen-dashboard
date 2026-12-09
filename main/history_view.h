@@ -11,3 +11,7 @@
  * task only.
  */
 lv_obj_t *history_view_create(lv_obj_t *back_screen, void (*screenshot)(void));
+
+/* Screen reached by swiping left from the history (the settings screen).
+   NULL (the default) leaves the left swipe unhandled. */
+void history_view_set_forward(lv_obj_t *screen);
