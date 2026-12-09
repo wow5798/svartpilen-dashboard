@@ -1,6 +1,7 @@
 #include "ble_time.h"
 #include "ble_ams.h"
 #include "ble_ancs.h"
+#include "ble_gopro.h"
 #include "ble_hid.h"
 #include "ble_shot.h"
 
@@ -610,6 +611,7 @@ static void on_sync(void)
                  bonds == 0 ? " (pair from iOS Settings > Bluetooth)" : "");
     }
     start_advertising();
+    ble_gopro_on_sync(s_own_addr_type);
 }
 
 static void on_reset(int reason)

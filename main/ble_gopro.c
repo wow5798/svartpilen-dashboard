@@ -1,0 +1,693 @@
+#include "ble_gopro.h"
+#include "ble_time.h"
+
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <string.h>
+#include <time.h>
+
+#include "esp_log.h"
+#include "host/ble_hs.h"
+#include "nimble/nimble_port.h"
+#include "nvs.h"
+
+static const char *TAG = "gopro";
+
+/* Open GoPro: control service 0xFEA6, characteristics GP-0072..0075 =
+   b5f9xxxx-aa8d-11e3-9046-0002a5d5c51b. */
+#define GOPRO_SERVICE_UUID 0xFEA6
+#define GP_UUID(x) BLE_UUID128_INIT(0x1b, 0xc5, 0xd5, 0xa5, 0x02, 0x00, 0x46, 0x90, \
+                                    0xe3, 0x11, 0x8d, 0xaa, (x), 0x00, 0xf9, 0xb5)
+static const ble_uuid128_t UUID_CMD = GP_UUID(0x72);
+static const ble_uuid128_t UUID_CMD_RSP = GP_UUID(0x73);
+static const ble_uuid128_t UUID_SET = GP_UUID(0x74);
+static const ble_uuid128_t UUID_SET_RSP = GP_UUID(0x75);
+static const ble_uuid128_t UUID_QRY = GP_UUID(0x76);
+static const ble_uuid128_t UUID_QRY_RSP = GP_UUID(0x77);
+
+/* Command IDs (packet: length, id, parameter length, parameter...). */
+#define CMD_SHUTTER      0x01
+#define CMD_DATE_TIME    0x0D
+#define CMD_PRESET_GROUP 0x3E
+#define PRESET_GROUP_VIDEO 1000
+#define QRY_STATUS       0x13   /* get status values */
+#define STATUS_ENCODING  10     /* 1 = recording */
+
+#define NVS_NAMESPACE "gopro"
+#define NVS_KEY_ADDR  "addr"
+
+#define TICK_MS          1000
+#define KEEPALIVE_TICKS  3      /* Open GoPro: keep-alive every 3 s */
+#define RSP_TIMEOUT_TICKS 3
+#define RECORD_TRIES     10     /* camera busy right after waking */
+#define TIME_TRIES       3
+#define ENC_TIMEOUT_TICKS 5
+#define CLOCK_WAIT_TICKS 5      /* iPhone clock, before recording without it */
+#define SKIP_MAX         4      /* unpaired cameras ignored this boot */
+
+typedef struct {
+    uint16_t def;
+    uint16_t val;
+} chr_t;
+
+static uint8_t s_own_addr_type;
+static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
+static bool s_connecting;
+
+static ble_addr_t s_saved;          /* the remembered camera */
+static bool s_have_saved;
+static ble_addr_t s_skip[SKIP_MAX]; /* cameras that would not pair */
+static int s_skip_count;
+
+static uint16_t s_svc_start, s_svc_end;
+static chr_t s_cmd, s_cmd_rsp, s_set, s_set_rsp, s_qry, s_qry_rsp;
+#define DEFS_MAX 16
+static uint16_t s_defs[DEFS_MAX];   /* every characteristic in the service */
+static int s_def_count;
+static bool s_encrypted;
+static bool s_ready;                /* notifications enabled */
+
+/* This connection: */
+static bool s_rec_checked;          /* recording state asked */
+static bool s_recorded;             /* recording (already, or started) */
+static atomic_int s_state;          /* ble_gopro_state_t, for the screen */
+static bool s_encoding;             /* last polled recording state */
+static bool s_preset_done;
+static bool s_time_done;            /* this connection */
+static int s_time_tries;
+static int s_record_tries;
+
+static uint8_t s_pending;           /* command waiting for its response, 0 = none */
+static int s_pending_ticks;
+static int s_tick;
+static int s_ready_tick;            /* s_tick when the camera became ready */
+
+static struct ble_npl_callout s_tick_co;
+static struct ble_npl_callout s_scan_co;
+
+static int gap_event(struct ble_gap_event *event, void *arg);
+static void start_scan(void);
+static void run_next(void);
+
+/* ---- remembered camera ---- */
+
+static void load_saved(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+    size_t size = sizeof(s_saved);
+    s_have_saved = nvs_get_blob(h, NVS_KEY_ADDR, &s_saved, &size) == ESP_OK &&
+                   size == sizeof(s_saved);
+    nvs_close(h);
+}
+
+static void save_camera(const ble_addr_t *addr)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        return;
+    }
+    if (nvs_set_blob(h, NVS_KEY_ADDR, addr, sizeof(*addr)) == ESP_OK) {
+        nvs_commit(h);
+        s_saved = *addr;
+        s_have_saved = true;
+        ESP_LOGI(TAG, "Camera remembered: %02X:%02X:%02X:%02X:%02X:%02X",
+                 addr->val[5], addr->val[4], addr->val[3], addr->val[2],
+                 addr->val[1], addr->val[0]);
+    }
+    nvs_close(h);
+}
+
+static bool skipped(const ble_addr_t *addr)
+{
+    for (int i = 0; i < s_skip_count; i++) {
+        if (ble_addr_cmp(&s_skip[i], addr) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void skip_camera(const ble_addr_t *addr)
+{
+    if (s_skip_count < SKIP_MAX && !skipped(addr)) {
+        s_skip[s_skip_count++] = *addr;
+    }
+}
+
+/* ---- commands ---- */
+
+static int on_write(uint16_t conn_handle, const struct ble_gatt_error *error,
+                    struct ble_gatt_attr *attr, void *arg)
+{
+    (void)conn_handle;
+    (void)attr;
+    if (error->status != 0) {
+        ESP_LOGW(TAG, "Write 0x%02X failed: status=%d", (unsigned)(uintptr_t)arg,
+                 error->status);
+    }
+    return 0;
+}
+
+static void send_to(uint16_t handle, const uint8_t *packet, uint16_t len)
+{
+    const int rc = ble_gattc_write_flat(s_conn, handle, packet, len, on_write,
+                                        (void *)(uintptr_t)packet[1]);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Command 0x%02X not sent: rc=%d", packet[1], rc);
+    }
+    s_pending = packet[1];
+    s_pending_ticks = 0;
+}
+
+static void send_command(const uint8_t *packet, uint16_t len)
+{
+    send_to(s_cmd.val, packet, len);
+}
+
+static void send_encoding_query(void)
+{
+    static const uint8_t packet[] = { 2, QRY_STATUS, STATUS_ENCODING };
+    s_record_tries++;
+    send_to(s_qry.val, packet, sizeof(packet));
+}
+
+static void send_date_time(void)
+{
+    const time_t now = time(NULL);
+    struct tm tm;
+    localtime_r(&now, &tm);   /* TZ=UTC0: the iPhone's local time */
+    const int year = tm.tm_year + 1900;
+    const uint8_t packet[] = {
+        9, CMD_DATE_TIME, 7, (uint8_t)(year >> 8), (uint8_t)year,
+        (uint8_t)(tm.tm_mon + 1), (uint8_t)tm.tm_mday, (uint8_t)tm.tm_hour,
+        (uint8_t)tm.tm_min, (uint8_t)tm.tm_sec,
+    };
+    ESP_LOGI(TAG, "Setting date/time %04d-%02d-%02d %02d:%02d:%02d", year,
+             tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min, tm.tm_sec);
+    s_time_tries++;
+    send_command(packet, sizeof(packet));
+}
+
+static void send_preset_video(void)
+{
+    static const uint8_t packet[] = {
+        4, CMD_PRESET_GROUP, 2, PRESET_GROUP_VIDEO >> 8, PRESET_GROUP_VIDEO & 0xFF,
+    };
+    s_record_tries++;
+    send_command(packet, sizeof(packet));
+}
+
+static void send_shutter_on(void)
+{
+    static const uint8_t packet[] = { 3, CMD_SHUTTER, 1, 1 };
+    ESP_LOGI(TAG, "Starting recording");
+    s_record_tries++;
+    send_command(packet, sizeof(packet));
+}
+
+static void send_keepalive(void)
+{
+    /* Setting 91 (keep alive) = 0x42. */
+    static const uint8_t packet[] = { 3, 0x5B, 1, 0x42 };
+    ble_gattc_write_flat(s_conn, s_set.val, packet, sizeof(packet), on_write,
+                         (void *)(uintptr_t)0x5B);
+}
+
+/* A step failed (error status or no response): retry on the next tick
+   unless it ran out of tries. */
+static void step_failed(uint8_t id)
+{
+    if (id == CMD_DATE_TIME && s_time_tries >= TIME_TRIES) {
+        ESP_LOGW(TAG, "Date/time not accepted; giving up for this connection");
+        s_time_done = true;
+    } else if (((id == QRY_STATUS && !s_rec_checked) || id == CMD_PRESET_GROUP || id == CMD_SHUTTER) &&
+               s_record_tries >= RECORD_TRIES) {
+        ESP_LOGE(TAG, "Recording could not be started");
+        s_recorded = true;   /* do not keep trying on this connection */
+    }
+}
+
+static void on_response(const uint8_t *v, uint16_t len)
+{
+    /* General 5-bit header: v[0] = length, then id, status. */
+    if (len < 3 || (v[0] & 0xE0) != 0) {
+        return;
+    }
+    const uint8_t id = v[1];
+    const uint8_t status = v[2];
+    if (id != s_pending) {
+        return;
+    }
+    s_pending = 0;
+    if (status != 0) {
+        ESP_LOGW(TAG, "Command 0x%02X: status %u", id, status);
+        step_failed(id);
+        return;   /* retried on the next tick */
+    }
+    switch (id) {
+    case QRY_STATUS:
+        /* id, status, then status id, length, value. */
+        if (len >= 6 && v[3] == STATUS_ENCODING) {
+            s_encoding = v[5] != 0;
+            if (!s_rec_checked) {
+                s_rec_checked = true;
+                if (s_encoding) {
+                    ESP_LOGI(TAG, "Already recording");
+                    s_recorded = true;
+                }
+            }
+        }
+        break;
+    case CMD_DATE_TIME:
+        ESP_LOGI(TAG, "Date/time set");
+        s_time_done = true;
+        break;
+    case CMD_PRESET_GROUP:
+        s_preset_done = true;
+        break;
+    case CMD_SHUTTER:
+        ESP_LOGI(TAG, "Recording started%s", s_time_done ? "" : " (clock not synced: time not set)");
+        s_recorded = true;
+        s_encoding = true;
+        break;
+    default:
+        break;
+    }
+    run_next();
+}
+
+/* Next step: the recording state first. While recording nothing is sent
+   (setting the time then stopped the recording). Otherwise the time,
+   waiting up to CLOCK_WAIT_TICKS for the iPhone's clock (skipped if it
+   does not come), then the video preset and the shutter. */
+static void run_next(void)
+{
+    if (!s_ready || s_pending != 0) {
+        return;
+    }
+    if (!s_rec_checked) {
+        send_encoding_query();
+    } else if (s_recorded) {
+        return;
+    } else if (!s_time_done && ble_time_is_synced()) {
+        send_date_time();
+    } else if (!s_time_done && s_tick - s_ready_tick < CLOCK_WAIT_TICKS) {
+        return;   /* waiting for the clock; tick() calls again */
+    } else if (!s_preset_done) {
+        send_preset_video();
+    } else {
+        send_shutter_on();
+    }
+}
+
+static void tick(struct ble_npl_event *ev)
+{
+    (void)ev;
+    if (s_conn == BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    s_tick++;
+    if (!s_encrypted && s_tick >= ENC_TIMEOUT_TICKS) {
+        ESP_LOGW(TAG, "Link not encrypted; disconnecting");
+        ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+        return;
+    }
+    if (s_ready && s_tick % KEEPALIVE_TICKS == 0) {
+        send_keepalive();
+        /* Poll the recording state for the screen once the start steps
+           are done (it never restarts a recording by itself). */
+        if (s_rec_checked && s_recorded && s_pending == 0) {
+            static const uint8_t q[] = { 2, QRY_STATUS, STATUS_ENCODING };
+            send_to(s_qry.val, q, sizeof(q));
+        }
+    }
+    atomic_store(&s_state, !s_ready ? GOPRO_CONNECTING
+                           : s_encoding ? GOPRO_RECORDING : GOPRO_CONNECTED);
+    if (s_pending != 0 && ++s_pending_ticks >= RSP_TIMEOUT_TICKS) {
+        ESP_LOGW(TAG, "Command 0x%02X: no response", s_pending);
+        const uint8_t id = s_pending;
+        s_pending = 0;
+        step_failed(id);
+    }
+    run_next();
+    ble_npl_callout_reset(&s_tick_co, ble_npl_time_ms_to_ticks32(TICK_MS));
+}
+
+/* ---- discovery ---- */
+
+static void setup_failed(const char *what, int status)
+{
+    ESP_LOGW(TAG, "%s failed: status=%d", what, status);
+    ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+}
+
+static int on_cccd_written(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           struct ble_gatt_attr *attr, void *arg);
+
+/* Finds the CCCD of a notify characteristic and enables notifications. */
+static int on_dsc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                  uint16_t chr_val_handle, const struct ble_gatt_dsc *dsc, void *arg)
+{
+    static uint16_t cccd;
+    if (error->status == 0) {
+        if (cccd == 0 &&
+            ble_uuid_cmp(&dsc->uuid.u, BLE_UUID16_DECLARE(BLE_GATT_DSC_CLT_CFG_UUID16)) == 0) {
+            cccd = dsc->handle;
+        }
+        return 0;
+    }
+    if (error->status != BLE_HS_EDONE) {
+        setup_failed("Descriptor discovery", error->status);
+        return 0;
+    }
+    if (cccd == 0) {
+        setup_failed("CCCD lookup", BLE_HS_ENOENT);
+        return 0;
+    }
+    static const uint8_t enable[2] = { 0x01, 0x00 };
+    const int rc = ble_gattc_write_flat(conn_handle, cccd, enable, sizeof(enable),
+                                        on_cccd_written, arg);
+    cccd = 0;
+    if (rc != 0) {
+        setup_failed("CCCD write", rc);
+    }
+    return 0;
+}
+
+static void enable_notify(const chr_t *chr, uint16_t end, int which)
+{
+    const int rc = ble_gattc_disc_all_dscs(s_conn, chr->val, end, on_dsc,
+                                           (void *)(intptr_t)which);
+    if (rc != 0) {
+        setup_failed("Descriptor discovery", rc);
+    }
+}
+
+/* End handle of a characteristic: before the next one's declaration. */
+static uint16_t chr_end(const chr_t *chr)
+{
+    uint16_t end = s_svc_end;
+    for (int i = 0; i < s_def_count; i++) {
+        if (s_defs[i] > chr->def && s_defs[i] - 1 < end) {
+            end = s_defs[i] - 1;
+        }
+    }
+    return end;
+}
+
+static int on_cccd_written(uint16_t conn_handle, const struct ble_gatt_error *error,
+                           struct ble_gatt_attr *attr, void *arg)
+{
+    (void)conn_handle;
+    (void)attr;
+    if (error->status != 0) {
+        setup_failed("Enable notifications", error->status);
+        return 0;
+    }
+    if ((intptr_t)arg == 0) {
+        enable_notify(&s_set_rsp, chr_end(&s_set_rsp), 1);
+        return 0;
+    }
+    if ((intptr_t)arg == 1) {
+        enable_notify(&s_qry_rsp, chr_end(&s_qry_rsp), 2);
+        return 0;
+    }
+    ESP_LOGI(TAG, "Camera ready");
+    s_ready = true;
+    s_ready_tick = s_tick;
+    run_next();
+    return 0;
+}
+
+static int on_chr(uint16_t conn_handle, const struct ble_gatt_error *error,
+                  const struct ble_gatt_chr *chr, void *arg)
+{
+    (void)conn_handle;
+    (void)arg;
+    if (error->status == 0) {
+        const chr_t c = { chr->def_handle, chr->val_handle };
+        if (s_def_count < DEFS_MAX) {
+            s_defs[s_def_count++] = chr->def_handle;
+        }
+        if (ble_uuid_cmp(&chr->uuid.u, &UUID_CMD.u) == 0) {
+            s_cmd = c;
+        } else if (ble_uuid_cmp(&chr->uuid.u, &UUID_CMD_RSP.u) == 0) {
+            s_cmd_rsp = c;
+        } else if (ble_uuid_cmp(&chr->uuid.u, &UUID_SET.u) == 0) {
+            s_set = c;
+        } else if (ble_uuid_cmp(&chr->uuid.u, &UUID_SET_RSP.u) == 0) {
+            s_set_rsp = c;
+        } else if (ble_uuid_cmp(&chr->uuid.u, &UUID_QRY.u) == 0) {
+            s_qry = c;
+        } else if (ble_uuid_cmp(&chr->uuid.u, &UUID_QRY_RSP.u) == 0) {
+            s_qry_rsp = c;
+        }
+        return 0;
+    }
+    if (error->status != BLE_HS_EDONE) {
+        setup_failed("Characteristic discovery", error->status);
+        return 0;
+    }
+    if (s_cmd.val == 0 || s_cmd_rsp.val == 0 || s_set.val == 0 || s_set_rsp.val == 0 ||
+        s_qry.val == 0 || s_qry_rsp.val == 0) {
+        setup_failed("GoPro characteristics", BLE_HS_ENOENT);
+        return 0;
+    }
+    enable_notify(&s_cmd_rsp, chr_end(&s_cmd_rsp), 0);
+    return 0;
+}
+
+static int on_svc(uint16_t conn_handle, const struct ble_gatt_error *error,
+                  const struct ble_gatt_svc *svc, void *arg)
+{
+    (void)arg;
+    if (error->status == 0) {
+        s_svc_start = svc->start_handle;
+        s_svc_end = svc->end_handle;
+        return 0;
+    }
+    if (error->status != BLE_HS_EDONE) {
+        setup_failed("Service discovery", error->status);
+        return 0;
+    }
+    if (s_svc_start == 0) {
+        setup_failed("GoPro service", BLE_HS_ENOENT);
+        return 0;
+    }
+    const int rc = ble_gattc_disc_all_chrs(conn_handle, s_svc_start, s_svc_end, on_chr, NULL);
+    if (rc != 0) {
+        setup_failed("Characteristic discovery", rc);
+    }
+    return 0;
+}
+
+/* ---- connection ---- */
+
+static void reset_link(void)
+{
+    s_conn = BLE_HS_CONN_HANDLE_NONE;
+    s_encrypted = false;
+    s_ready = false;
+    s_svc_start = s_svc_end = 0;
+    s_def_count = 0;
+    memset(&s_cmd, 0, sizeof(s_cmd));
+    memset(&s_cmd_rsp, 0, sizeof(s_cmd_rsp));
+    memset(&s_set, 0, sizeof(s_set));
+    memset(&s_set_rsp, 0, sizeof(s_set_rsp));
+    memset(&s_qry, 0, sizeof(s_qry));
+    memset(&s_qry_rsp, 0, sizeof(s_qry_rsp));
+    s_rec_checked = false;
+    s_recorded = false;
+    s_encoding = false;
+    atomic_store(&s_state, GOPRO_NONE);
+    s_record_tries = 0;
+    s_preset_done = false;
+    s_time_done = false;
+    s_time_tries = 0;
+    s_pending = 0;
+    s_tick = 0;
+}
+
+static void scan_later(int ms)
+{
+    ble_npl_callout_reset(&s_scan_co, ble_npl_time_ms_to_ticks32(ms));
+}
+
+static void scan_event(struct ble_npl_event *ev)
+{
+    (void)ev;
+    start_scan();
+}
+
+static bool is_gopro(const struct ble_hs_adv_fields *fields)
+{
+    for (int i = 0; i < fields->num_uuids16; i++) {
+        if (ble_uuid_u16(&fields->uuids16[i].u) == GOPRO_SERVICE_UUID) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void on_found(const struct ble_gap_disc_desc *disc)
+{
+    if (s_connecting || s_conn != BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    struct ble_hs_adv_fields fields;
+    if (ble_hs_adv_parse_fields(&fields, disc->data, disc->length_data) != 0 ||
+        !is_gopro(&fields)) {
+        return;
+    }
+    if (s_have_saved ? ble_addr_cmp(&disc->addr, &s_saved) != 0 : skipped(&disc->addr)) {
+        return;
+    }
+    ble_gap_disc_cancel();
+    ESP_LOGI(TAG, "GoPro found (%s); connecting", s_have_saved ? "remembered" : "new");
+    const int rc = ble_gap_connect(s_own_addr_type, &disc->addr, 10000, NULL,
+                                   gap_event, NULL);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Connect failed: rc=%d", rc);
+        scan_later(2000);
+        return;
+    }
+    s_connecting = true;
+}
+
+static void start_scan(void)
+{
+    if (s_connecting || s_conn != BLE_HS_CONN_HANDLE_NONE) {
+        return;
+    }
+    /* Passive, 30 ms every 300 ms: light on the iPhone link. */
+    const struct ble_gap_disc_params params = {
+        .itvl = 480,
+        .window = 48,
+        .filter_duplicates = 1,
+        .passive = 1,
+    };
+    const int rc = ble_gap_disc(s_own_addr_type, BLE_HS_FOREVER, &params, gap_event, NULL);
+    if (rc != 0 && rc != BLE_HS_EALREADY) {
+        ESP_LOGW(TAG, "Scan failed: rc=%d", rc);
+        scan_later(5000);
+    }
+}
+
+static int gap_event(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    struct ble_gap_conn_desc desc;
+
+    switch (event->type) {
+    case BLE_GAP_EVENT_DISC:
+        on_found(&event->disc);
+        return 0;
+
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+        scan_later(1000);
+        return 0;
+
+    case BLE_GAP_EVENT_CONNECT:
+        s_connecting = false;
+        if (event->connect.status != 0) {
+            ESP_LOGW(TAG, "Connection failed: status=%d", event->connect.status);
+            scan_later(2000);
+            return 0;
+        }
+        reset_link();
+        s_conn = event->connect.conn_handle;
+        ESP_LOGI(TAG, "Connected; encrypting");
+        /* The camera needs an encrypted link: pairs (Just Works) on the
+           first connection, re-encrypts with the bond afterwards. */
+        {
+            const int rc = ble_gap_security_initiate(s_conn);
+            /* The camera often starts the encryption itself at the same
+               moment (rc EALREADY / ENOMEM): not fatal. A link still not
+               encrypted after ENC_TIMEOUT_TICKS is dropped in tick(). */
+            if (rc != 0) {
+                ESP_LOGI(TAG, "Security initiate: rc=%d (camera may encrypt itself)", rc);
+            }
+        }
+        ble_npl_callout_reset(&s_tick_co, ble_npl_time_ms_to_ticks32(TICK_MS));
+        return 0;
+
+    case BLE_GAP_EVENT_ENC_CHANGE:
+        if (ble_gap_conn_find(event->enc_change.conn_handle, &desc) != 0) {
+            return 0;
+        }
+        if (event->enc_change.status != 0) {
+            ESP_LOGW(TAG, "Encryption failed: status=%d%s", event->enc_change.status,
+                     s_have_saved ? "" : " (is the camera in pairing mode?)");
+            if (event->enc_change.status == BLE_HS_HCI_ERR(BLE_ERR_PINKEY_MISSING)) {
+                /* The camera forgot us: pair again next time. */
+                ble_store_util_delete_peer(&desc.peer_id_addr);
+            }
+            if (!s_have_saved) {
+                skip_camera(&desc.peer_id_addr);
+            }
+            ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
+            return 0;
+        }
+        s_encrypted = true;
+        if (!s_have_saved) {
+            save_camera(&desc.peer_id_addr);
+        }
+        ESP_LOGI(TAG, "Link encrypted; discovering the control service");
+        if (ble_gattc_disc_svc_by_uuid(s_conn, BLE_UUID16_DECLARE(GOPRO_SERVICE_UUID),
+                                       on_svc, NULL) != 0) {
+            setup_failed("Service discovery", -1);
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_NOTIFY_RX:
+        if ((event->notify_rx.attr_handle == s_cmd_rsp.val ||
+             event->notify_rx.attr_handle == s_qry_rsp.val) &&
+            event->notify_rx.om != NULL) {
+            uint8_t v[16];
+            uint16_t len = 0;
+            ble_hs_mbuf_to_flat(event->notify_rx.om, v, sizeof(v), &len);
+            ESP_LOG_BUFFER_HEX_LEVEL(TAG, v, len, ESP_LOG_DEBUG);
+            on_response(v, len);
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_REPEAT_PAIRING:
+        /* The camera was reset and pairs anew: drop the old bond. */
+        if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+            ble_store_util_delete_peer(&desc.peer_id_addr);
+        }
+        return BLE_GAP_REPEAT_PAIRING_RETRY;
+
+    case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGI(TAG, "Disconnected: reason=0x%03X", event->disconnect.reason);
+        reset_link();
+        scan_later(2000);
+        return 0;
+
+    default:
+        return 0;
+    }
+}
+
+void ble_gopro_on_sync(uint8_t own_addr_type)
+{
+    static bool inited;
+    s_own_addr_type = own_addr_type;
+    if (!inited) {
+        inited = true;
+        ble_npl_callout_init(&s_tick_co, nimble_port_get_dflt_eventq(), tick, NULL);
+        ble_npl_callout_init(&s_scan_co, nimble_port_get_dflt_eventq(), scan_event, NULL);
+        load_saved();
+        ESP_LOGI(TAG, "Looking for %s GoPro", s_have_saved ? "the remembered" : "a new");
+    }
+    s_connecting = false;
+    start_scan();
+}
+
+ble_gopro_state_t ble_gopro_state(void)
+{
+    return (ble_gopro_state_t)atomic_load(&s_state);
+}

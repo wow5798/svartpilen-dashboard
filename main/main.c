@@ -12,6 +12,7 @@
 #include "ble_ancs.h"
 #include "ble_time.h"
 #include "boot_summary.h"
+#include "ble_gopro.h"
 #include "can_bus.h"
 #include "di_button.h"
 #include "fuel_gauge.h"
@@ -792,8 +793,22 @@ static bool is_fresh(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms)
     return (uint32_t)(now_ms - last_rx_ms) <= timeout_ms;
 }
 
+/* Header badge: the GoPro while CAN is listening (normal), the CAN state
+   otherwise (offline / error / bus off). GoPro: dim when not connected,
+   white when connected, red background while recording. */
 static void apply_can_status(can_bus_state_t state)
 {
+    if (state == CAN_BUS_LISTENING) {
+        const ble_gopro_state_t gopro = ble_gopro_state();
+        lv_label_set_text(can_status_label, "GoPro");
+        lv_obj_set_style_bg_color(can_status_box,
+                                  lv_color_hex(gopro == GOPRO_RECORDING ? C_RED : C_PANEL),
+                                  LV_PART_MAIN);
+        lv_obj_set_style_text_color(can_status_label,
+                                    lv_color_hex(gopro >= GOPRO_CONNECTED ? C_TEXT : C_LINE),
+                                    LV_PART_MAIN);
+        return;
+    }
     const char *text = "CAN OFFLINE";
     uint32_t color = 0x087B43;
     uint32_t text_color = C_TEXT;
@@ -848,8 +863,11 @@ static void can_ui_update(lv_timer_t *timer)
     (void)timer;
 
     const int can_state = atomic_load(&pending_can_state);
-    if (can_state != applied_can_state) {
+    static int applied_gopro = -1;
+    const int gopro = (int)ble_gopro_state();
+    if (can_state != applied_can_state || gopro != applied_gopro) {
         applied_can_state = can_state;
+        applied_gopro = gopro;
         apply_can_status((can_bus_state_t)can_state);
     }
 
