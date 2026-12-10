@@ -34,6 +34,7 @@ static const ble_uuid128_t UUID_QRY_RSP = GP_UUID(0x77);
 #define PRESET_GROUP_VIDEO 1000
 #define QRY_STATUS       0x13   /* get status values */
 #define STATUS_ENCODING  10     /* 1 = recording */
+#define STATUS_ACTIVE_PRESET 97 /* current preset id (int32) */
 
 /* Preset status is a protobuf message on the query channel:
    [length][feature 0xF5][action][protobuf]. Asking sets
@@ -407,9 +408,11 @@ static void parse_preset_status(const uint8_t *data, size_t len)
     }
     memcpy(s_presets, found, sizeof(found));
     atomic_store(&s_preset_count, count);
-    atomic_store(&s_active_preset, (int)active);
+    if (active >= 0) {   /* the list has no active field: status 97 sets it */
+        atomic_store(&s_active_preset, (int)active);
+    }
     atomic_fetch_add(&s_presets_gen, 1);
-    ESP_LOGI(TAG, "Presets: %d in the video group, active %d", count, (int)active);
+    ESP_LOGI(TAG, "Presets: %d in the video group", count);
     for (int i = 0; i < count; i++) {
         ESP_LOGI(TAG, "  preset %d: %s (%s)", (int)found[i].id, found[i].title,
                  found[i].spec);
@@ -509,7 +512,7 @@ static void send_command(const uint8_t *packet, uint16_t len)
 
 static void send_encoding_query(void)
 {
-    static const uint8_t packet[] = { 2, QRY_STATUS, STATUS_ENCODING };
+    static const uint8_t packet[] = { 3, QRY_STATUS, STATUS_ENCODING, STATUS_ACTIVE_PRESET };
     s_record_tries++;
     send_to(s_qry.val, packet, sizeof(packet));
 }
@@ -753,7 +756,21 @@ static void on_response(const uint8_t *v, uint16_t len)
     }
     switch (id) {
     case QRY_STATUS:
-        /* id, status, then status id, length, value. */
+        /* id, status, then (status id, length, big-endian value)... */
+        for (uint16_t i = 3; i + 2 <= len && i + 2 + v[i + 1] <= len; i += 2 + v[i + 1]) {
+            if (v[i] != STATUS_ACTIVE_PRESET || v[i + 1] == 0 || v[i + 1] > 4) {
+                continue;
+            }
+            int32_t id = 0;
+            for (int k = 0; k < v[i + 1]; k++) {
+                id = (int32_t)(((uint32_t)id << 8) | v[i + 2 + k]);
+            }
+            if (id != atomic_load(&s_active_preset)) {
+                ESP_LOGI(TAG, "Active preset %d", (int)id);
+                atomic_store(&s_active_preset, (int)id);
+                atomic_fetch_add(&s_presets_gen, 1);
+            }
+        }
         if (len >= 6 && v[3] == STATUS_ENCODING) {
             s_encoding = v[5] != 0;
             if (s_restart == RESTART_WAIT_IDLE) {
@@ -801,8 +818,9 @@ static void on_response(const uint8_t *v, uint16_t len)
 /* Next step: the recording state first. While recording nothing is sent
    (setting the time then stopped the recording). Otherwise the time,
    waiting up to CLOCK_WAIT_TICKS for the iPhone's clock (skipped if it
-   does not come), then the video preset group, the preset list, the
-   chosen preset, and the shutter. */
+   does not come), then the video preset group, the chosen preset, and
+   the shutter. The preset list is asked right after the recording state,
+   whether recording or not. */
 static void run_next(void)
 {
     if (!s_ready || s_pending != 0 || s_restart != RESTART_NONE) {
@@ -810,6 +828,12 @@ static void run_next(void)
     }
     if (!s_rec_checked) {
         send_encoding_query();
+    } else if (s_pstat == PSTAT_NONE) {
+        /* The preset list on every connection, also while recording (a
+           read-only query), so the settings screen has its buttons. */
+        send_preset_status_query();
+    } else if (s_pstat == PSTAT_SENT) {
+        return;   /* the reply (or its timeout) calls again */
     } else if (s_recorded) {
         return;
     } else if (!s_time_done && ble_time_is_synced()) {
@@ -820,10 +844,6 @@ static void run_next(void)
         return;   /* pausing after refusals; tick() calls again */
     } else if (!s_preset_done) {
         send_preset_video();
-    } else if (s_pstat == PSTAT_NONE) {
-        send_preset_status_query();
-    } else if (s_pstat == PSTAT_SENT) {
-        return;   /* the reply (or its timeout) calls again */
     } else if (atomic_load(&s_preset_sel) >= 0 && !s_preset_applied &&
                atomic_load(&s_preset_sel) != atomic_load(&s_active_preset)) {
         send_load_preset(atomic_load(&s_preset_sel));
@@ -867,7 +887,7 @@ static void service(void)
             ESP_LOGE(TAG, "Camera still recording; preset applies next time");
             s_restart = RESTART_NONE;
         } else {
-            static const uint8_t q[] = { 2, QRY_STATUS, STATUS_ENCODING };
+            static const uint8_t q[] = { 3, QRY_STATUS, STATUS_ENCODING, STATUS_ACTIVE_PRESET };
             send_to(s_qry.val, q, sizeof(q));
         }
     }
@@ -908,7 +928,7 @@ static void tick(struct ble_npl_event *ev)
            are done (it never restarts a recording by itself). */
         if (s_rec_checked && s_recorded && s_pending == 0 &&
             s_restart == RESTART_NONE) {
-            static const uint8_t q[] = { 2, QRY_STATUS, STATUS_ENCODING };
+            static const uint8_t q[] = { 3, QRY_STATUS, STATUS_ENCODING, STATUS_ACTIVE_PRESET };
             send_to(s_qry.val, q, sizeof(q));
         }
     }
