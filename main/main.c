@@ -576,14 +576,20 @@ static void dash_gesture_event(lv_event_t *event)
     }
 }
 
-/* True while the lean screen is shown (set in the LVGL task, read by the
-   DI0 button task). */
+/* True while the lean / settings screen is shown (set in the LVGL task,
+   read by the DI0 button task). */
 static atomic_bool lean_screen_active;
+static atomic_bool settings_screen_active;
 
-/* DI0 short press on the lean screen resets the peak lean instead of
-   sending "next track". */
+/* DI0 short press: on the settings (GoPro preset) screen it toggles
+   recording, on the lean screen it resets the peak lean; elsewhere it
+   sends "next track". */
 static bool di0_short_press(void)
 {
+    if (atomic_load(&settings_screen_active)) {
+        ble_gopro_toggle_recording();
+        return true;
+    }
     if (!atomic_load(&lean_screen_active)) {
         return false;
     }
@@ -902,6 +908,8 @@ static void can_ui_update(lv_timer_t *timer)
     /* Lean screen (only while shown): MPU-6050 lean angle. */
     atomic_store(&lean_screen_active,
                  lean_screen != NULL && lv_screen_active() == lean_screen);
+    atomic_store(&settings_screen_active,
+                 settings_screen != NULL && lv_screen_active() == settings_screen);
     if (atomic_load(&lean_screen_active)) {
         imu_lean_view_t imu;
         imu_lean_get(&imu);
@@ -1308,7 +1316,8 @@ void app_main(void)
                  esp_err_to_name(ble_result));
     }
 
-    /* DI0 push button -> next (short) / previous (long) track over BLE HID. */
+    /* DI0 push button -> next (short) / previous (long) track over BLE HID;
+       the short press is screen-dependent (see di0_short_press). */
     di_button_set_short_hook(di0_short_press);
     esp_err_t button_result = di_button_start();
     if (button_result != ESP_OK) {

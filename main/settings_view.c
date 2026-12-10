@@ -117,7 +117,9 @@ static void refresh(void)
     lv_obj_set_style_bg_color(s_status, lv_color_hex(bg), LV_PART_MAIN);
     lv_obj_set_style_text_color(s_status, lv_color_hex(color), LV_PART_MAIN);
     lv_label_set_text(s_note, st == GOPRO_RECORDING
-                                  ? "RECORDING: A NEW PRESET RESTARTS THE RECORDING"
+                                  ? "RECORDING: DI0 STOPS / A NEW PRESET RESTARTS"
+                              : ble_gopro_recording_held()
+                                  ? "STOPPED BY DI0: PRESS DI0 TO START RECORDING"
                               : st == GOPRO_CONNECTED
                                   ? "STOPPED: A NEW PRESET STARTS RECORDING"
                                   : "THE PRESET APPLIES BEFORE RECORDING STARTS");
