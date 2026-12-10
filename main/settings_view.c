@@ -323,12 +323,6 @@ lv_obj_t *settings_view_create(lv_obj_t *back_screen, void (*screenshot)(void))
               &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
     make_text(forget, "DELETE THE REMEMBERED CAMERA", 20, 45, 324, 20,
               &lv_font_dinish_semibold_14, C_MUTED, LV_TEXT_ALIGN_LEFT);
-    make_text(screen,
-              "DELETES THE CAMERA ADDRESS AND\n"
-              "BOND. THE NEXT GOPRO FOUND\n"
-              "PAIRS AS A NEW CAMERA.",
-              416, 118, 356, 66, &lv_font_dinish_semibold_14, C_MUTED,
-              LV_TEXT_ALIGN_LEFT);
 
     /* Camera presets: the buttons are filled from the preset list the
        camera returns on connection (3 x 3, first 9 presets). */
