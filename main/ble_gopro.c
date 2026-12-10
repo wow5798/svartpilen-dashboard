@@ -77,14 +77,26 @@ static atomic_bool s_mode_dirty;    /* selection changed: apply it again */
 static bool s_mode_applied;         /* mode written on this connection */
 static int s_mode_step;             /* next setting of the mode to write */
 static bool s_mode_alt;             /* current step uses its fallback */
+static bool s_mode_retried;         /* current step was sent again once */
+static ble_npl_time_t s_mode_hold;  /* no setting before this time */
 static bool s_set_inflight;         /* a setting write waits for its reply */
 static uint8_t s_set_id;            /* ... its setting id */
 static int s_set_ticks;             /* ... ticks since it was sent */
 static bool s_encoding;             /* last polled recording state */
+/* Mode changed while recording: stop, wait until the camera is idle,
+   write the mode, start again (the normal start steps). */
+typedef enum { RESTART_NONE, RESTART_STOP, RESTART_WAIT_IDLE } restart_t;
+static restart_t s_restart;
+static int s_restart_tries;
+#define RECORD_PAUSE_MS 5000    /* after RECORD_TRIES refusals, then again */
+#define MODE_RETRY_MS   500     /* a rejected setting, sent again once */
+#define RESTART_POLL_MS 300     /* recording state while waiting for idle */
+#define RESTART_POLLS   30      /* ... about 10 s */
 static bool s_preset_done;
 static bool s_time_done;            /* this connection */
 static int s_time_tries;
 static int s_record_tries;
+static ble_npl_time_t s_record_hold; /* no start step before this time */
 
 static uint8_t s_pending;           /* command waiting for its response, 0 = none */
 static int s_pending_ticks;
@@ -92,11 +104,14 @@ static int s_tick;
 static int s_ready_tick;            /* s_tick when the camera became ready */
 
 static struct ble_npl_callout s_tick_co;
+static struct ble_npl_callout s_kick_co;
+static atomic_bool s_co_ready;      /* callouts initialised */
 static struct ble_npl_callout s_scan_co;
 
 static int gap_event(struct ble_gap_event *event, void *arg);
 static void start_scan(void);
 static void run_next(void);
+static void kick(int ms);
 
 /* ---- shooting modes ---- */
 
@@ -261,6 +276,14 @@ static void send_shutter_on(void)
     send_command(packet, sizeof(packet));
 }
 
+static void send_shutter_off(void)
+{
+    static const uint8_t packet[] = { 3, CMD_SHUTTER, 1, 0 };
+    ESP_LOGI(TAG, "Stopping recording to change the mode");
+    s_restart_tries++;
+    send_command(packet, sizeof(packet));
+}
+
 static void send_keepalive(void)
 {
     /* Setting 91 (keep alive) = 0x42. */
@@ -277,6 +300,14 @@ static void mode_step_advance(bool ok)
         return;
     }
     const set_step_t *step = &MODE_TABLE[sel][s_mode_step];
+    if (!ok && !s_mode_retried) {
+        /* Often rejected just after a stop or another setting: the same
+           value once more, 0.5 s later. */
+        s_mode_retried = true;
+        s_mode_hold = ble_npl_time_get() + ble_npl_time_ms_to_ticks32(MODE_RETRY_MS);
+        kick(MODE_RETRY_MS);
+        return;
+    }
     if (!ok && step->alt >= 0 && !s_mode_alt) {
         s_mode_alt = true;   /* retry this step with the fallback value */
         return;
@@ -286,6 +317,7 @@ static void mode_step_advance(bool ok)
     }
     s_mode_step++;
     s_mode_alt = false;
+    s_mode_retried = false;
     if (s_mode_step >= MODE_STEPS) {
         s_mode_applied = true;
         ESP_LOGI(TAG, "Mode %d applied", sel);
@@ -313,8 +345,12 @@ static void send_setting(uint8_t id, uint8_t value)
 static void mode_drive(void)
 {
     const int sel = atomic_load(&s_mode_sel);
+    /* After the video preset group: loading it afterwards would replace
+       the settings just written. */
     if (!s_ready || sel < 0 || s_mode_applied || !s_rec_checked ||
-        s_recorded || s_pending != 0 || s_set_inflight) {
+        s_recorded || !s_preset_done || s_pending != 0 || s_set_inflight ||
+        (int32_t)(ble_npl_time_get() - s_record_hold) < 0 ||
+        (int32_t)(ble_npl_time_get() - s_mode_hold) < 0) {
         return;
     }
     const set_step_t *step = &MODE_TABLE[sel][s_mode_step];
@@ -332,19 +368,33 @@ static void on_set_response(const uint8_t *v, uint16_t len)
         ESP_LOGW(TAG, "Setting %u: status %u", v[1], v[2]);
     }
     mode_step_advance(v[2] == 0);
+    mode_drive();   /* the next setting, or */
+    run_next();     /* the shutter once the mode is written */
 }
 
 /* A step failed (error status or no response): retry on the next tick
    unless it ran out of tries. */
 static void step_failed(uint8_t id)
 {
+    if (s_restart != RESTART_NONE) {
+        if (s_restart_tries >= RECORD_TRIES) {
+            ESP_LOGE(TAG, "Recording could not be stopped; mode applies next time");
+            s_restart = RESTART_NONE;
+        }
+        return;   /* retried on the next tick */
+    }
     if (id == CMD_DATE_TIME && s_time_tries >= TIME_TRIES) {
         ESP_LOGW(TAG, "Date/time not accepted; giving up for this connection");
         s_time_done = true;
     } else if (((id == QRY_STATUS && !s_rec_checked) || id == CMD_PRESET_GROUP || id == CMD_SHUTTER) &&
                s_record_tries >= RECORD_TRIES) {
-        ESP_LOGE(TAG, "Recording could not be started");
-        s_recorded = true;   /* do not keep trying on this connection */
+        /* A camera just woken can refuse for a while: keep trying while
+           connected, after a pause (only this start: a recording the
+           rider stops later is never restarted). */
+        ESP_LOGW(TAG, "Recording not started yet; trying again in %d s",
+                 RECORD_PAUSE_MS / 1000);
+        s_record_tries = 0;
+        s_record_hold = ble_npl_time_get() + ble_npl_time_ms_to_ticks32(RECORD_PAUSE_MS);
     }
 }
 
@@ -370,6 +420,9 @@ static void on_response(const uint8_t *v, uint16_t len)
         /* id, status, then status id, length, value. */
         if (len >= 6 && v[3] == STATUS_ENCODING) {
             s_encoding = v[5] != 0;
+            if (s_restart == RESTART_WAIT_IDLE) {
+                kick(s_encoding ? RESTART_POLL_MS : 0);
+            }
             if (!s_rec_checked) {
                 s_rec_checked = true;
                 if (s_encoding) {
@@ -387,6 +440,12 @@ static void on_response(const uint8_t *v, uint16_t len)
         s_preset_done = true;
         break;
     case CMD_SHUTTER:
+        if (s_restart == RESTART_STOP) {
+            s_restart = RESTART_WAIT_IDLE;
+            s_restart_tries = 0;
+            kick(RESTART_POLL_MS);
+            break;
+        }
         ESP_LOGI(TAG, "Recording started%s", s_time_done ? "" : " (clock not synced: time not set)");
         s_recorded = true;
         s_encoding = true;
@@ -394,6 +453,7 @@ static void on_response(const uint8_t *v, uint16_t len)
     default:
         break;
     }
+    mode_drive();
     run_next();
 }
 
@@ -403,7 +463,7 @@ static void on_response(const uint8_t *v, uint16_t len)
    does not come), then the video preset and the shutter. */
 static void run_next(void)
 {
-    if (!s_ready || s_pending != 0) {
+    if (!s_ready || s_pending != 0 || s_restart != RESTART_NONE) {
         return;
     }
     if (!s_rec_checked) {
@@ -414,12 +474,74 @@ static void run_next(void)
         send_date_time();
     } else if (!s_time_done && s_tick - s_ready_tick < CLOCK_WAIT_TICKS) {
         return;   /* waiting for the clock; tick() calls again */
+    } else if ((int32_t)(ble_npl_time_get() - s_record_hold) < 0) {
+        return;   /* pausing after refusals; tick() calls again */
     } else if (!s_preset_done) {
         send_preset_video();
     } else if (atomic_load(&s_mode_sel) >= 0 && !s_mode_applied) {
         return;   /* mode_drive() writes the mode before recording starts */
     } else {
         send_shutter_on();
+    }
+}
+
+/* Mode change and restart steps, then the start steps. Runs from tick()
+   and, without waiting for the next tick, from kick(). */
+static void service(void)
+{
+    if (atomic_exchange(&s_mode_dirty, false)) {
+        s_mode_applied = false;
+        s_mode_step = 0;
+        s_mode_alt = false;
+        s_mode_retried = false;
+        if (s_ready && s_recorded && s_encoding) {
+            s_restart = RESTART_STOP;
+            s_restart_tries = 0;
+        } else if (s_ready && s_rec_checked && s_recorded && s_restart == RESTART_NONE) {
+            /* Recording was stopped (by the rider): the start steps write
+               the new mode and start recording with it. */
+            ESP_LOGI(TAG, "Not recording; applying the new mode and starting");
+            s_recorded = false;
+            s_record_tries = 0;
+            s_time_done = true;
+        }
+    }
+    if (s_restart == RESTART_STOP && s_pending == 0) {
+        send_shutter_off();
+    } else if (s_restart == RESTART_WAIT_IDLE && s_pending == 0) {
+        if (!s_encoding) {
+            /* Idle: the start steps write the mode and start recording
+               (the time is left as it is: set at the first start). */
+            ESP_LOGI(TAG, "Stopped; applying the new mode");
+            s_restart = RESTART_NONE;
+            s_recorded = false;
+            s_record_tries = 0;
+            s_time_done = true;
+        } else if (++s_restart_tries > RESTART_POLLS) {
+            ESP_LOGE(TAG, "Camera still recording; mode applies next time");
+            s_restart = RESTART_NONE;
+        } else {
+            static const uint8_t q[] = { 2, QRY_STATUS, STATUS_ENCODING };
+            send_to(s_qry.val, q, sizeof(q));
+        }
+    }
+    mode_drive();
+    run_next();
+}
+
+static void kick_event(struct ble_npl_event *ev)
+{
+    (void)ev;
+    if (s_conn != BLE_HS_CONN_HANDLE_NONE) {
+        service();
+    }
+}
+
+/* Runs service() in the host task after ms (any task). */
+static void kick(int ms)
+{
+    if (atomic_load(&s_co_ready)) {
+        ble_npl_callout_reset(&s_kick_co, ble_npl_time_ms_to_ticks32(ms > 0 ? ms : 1));
     }
 }
 
@@ -439,7 +561,8 @@ static void tick(struct ble_npl_event *ev)
         send_keepalive();
         /* Poll the recording state for the screen once the start steps
            are done (it never restarts a recording by itself). */
-        if (s_rec_checked && s_recorded && s_pending == 0) {
+        if (s_rec_checked && s_recorded && s_pending == 0 &&
+            s_restart == RESTART_NONE) {
             static const uint8_t q[] = { 2, QRY_STATUS, STATUS_ENCODING };
             send_to(s_qry.val, q, sizeof(q));
         }
@@ -457,13 +580,7 @@ static void tick(struct ble_npl_event *ev)
         s_set_inflight = false;
         mode_step_advance(false);
     }
-    if (atomic_exchange(&s_mode_dirty, false)) {
-        s_mode_applied = false;
-        s_mode_step = 0;
-        s_mode_alt = false;
-    }
-    mode_drive();
-    run_next();
+    service();
     ble_npl_callout_reset(&s_tick_co, ble_npl_time_ms_to_ticks32(TICK_MS));
 }
 
@@ -635,6 +752,7 @@ static void reset_link(void)
     s_encoding = false;
     atomic_store(&s_state, GOPRO_NONE);
     s_record_tries = 0;
+    s_record_hold = ble_npl_time_get();
     s_preset_done = false;
     s_time_done = false;
     s_time_tries = 0;
@@ -643,7 +761,9 @@ static void reset_link(void)
     s_mode_applied = false;
     s_mode_step = 0;
     s_mode_alt = false;
+    s_mode_retried = false;
     s_set_inflight = false;
+    s_restart = RESTART_NONE;
 }
 
 static void scan_later(int ms)
@@ -820,6 +940,8 @@ void ble_gopro_on_sync(uint8_t own_addr_type)
         inited = true;
         ble_npl_callout_init(&s_tick_co, nimble_port_get_dflt_eventq(), tick, NULL);
         ble_npl_callout_init(&s_scan_co, nimble_port_get_dflt_eventq(), scan_event, NULL);
+        ble_npl_callout_init(&s_kick_co, nimble_port_get_dflt_eventq(), kick_event, NULL);
+        atomic_store(&s_co_ready, true);
         load_saved();
         load_mode();
         ESP_LOGI(TAG, "Looking for %s GoPro", s_have_saved ? "the remembered" : "a new");
@@ -840,8 +962,8 @@ int ble_gopro_mode(void)
 
 void ble_gopro_set_mode(int mode)
 {
-    if (mode < 0 || mode >= GOPRO_MODE_COUNT) {
-        return;
+    if (mode < 0 || mode >= GOPRO_MODE_COUNT || mode == atomic_load(&s_mode_sel)) {
+        return;   /* the same mode again: no restart of a recording */
     }
     atomic_store(&s_mode_sel, mode);
     atomic_store(&s_mode_dirty, true);
@@ -852,6 +974,7 @@ void ble_gopro_set_mode(int mode)
         nvs_close(h);
     }
     ESP_LOGI(TAG, "Mode %d selected", mode);
+    kick(0);   /* act now, not at the next tick */
 }
 
 bool ble_gopro_forget(void)

@@ -41,9 +41,11 @@ bool ble_gopro_forget(void);
 
 /* Shooting modes (settings screen). The selected mode's settings are
    written to the camera on every connection, after the video preset
-   group is loaded and before recording starts; while the camera is
-   recording nothing is changed, so a mode chosen then applies at the
-   next connection. The selection is kept in NVS. */
+   group is loaded and before recording starts. A mode chosen while the
+   camera records stops the recording, writes the mode and starts it
+   again (a new file, a few seconds not recorded); one chosen while a
+   connected camera is stopped is written and recording starts with it.
+   The selection is kept in NVS. */
 #define GOPRO_MODE_COUNT 4
 int ble_gopro_mode(void);            /* selected mode 0..3, -1 = none */
 void ble_gopro_set_mode(int mode);   /* 0..GOPRO_MODE_COUNT-1 */
