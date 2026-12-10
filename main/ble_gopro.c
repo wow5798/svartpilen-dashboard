@@ -87,6 +87,15 @@ static bool s_recorded;             /* recording (already, or started) */
 static atomic_int s_state;          /* ble_gopro_state_t, for the screen */
 static bool s_encoding;             /* last polled recording state */
 
+/* DI0 toggle on the settings screen: while the hold is on, recording
+   stays stopped (the start steps prime the preset but never start)
+   until the button is pressed again. Per connection: a reconnect
+   records as usual. */
+static atomic_bool s_manual_hold;
+static atomic_bool s_toggle_req;    /* DI0 pressed: flip in service() */
+static bool s_stop_sent;            /* manual shutter-off in flight */
+static int s_stop_tries;
+
 /* Camera presets (the video group), fetched once per connection. */
 static atomic_int s_preset_sel = -1; /* chosen preset id, -1 = camera's own */
 static atomic_bool s_preset_dirty;   /* selection changed: apply it again */
@@ -551,11 +560,17 @@ static void send_shutter_on(void)
     send_command(packet, sizeof(packet));
 }
 
-static void send_shutter_off(void)
+static void send_shutter_off(bool manual)
 {
     static const uint8_t packet[] = { 3, CMD_SHUTTER, 1, 0 };
-    ESP_LOGI(TAG, "Stopping recording to change the preset");
-    s_restart_tries++;
+    if (manual) {
+        ESP_LOGI(TAG, "Stopping recording (DI0)");
+        s_stop_sent = true;
+        s_stop_tries++;
+    } else {
+        ESP_LOGI(TAG, "Stopping recording to change the preset");
+        s_restart_tries++;
+    }
     send_command(packet, sizeof(packet));
 }
 
@@ -705,6 +720,13 @@ static bool pstat_feed(const uint8_t *v, uint16_t len)
    unless it ran out of tries. */
 static void step_failed(uint8_t id)
 {
+    if (id == CMD_SHUTTER && s_stop_sent) {
+        s_stop_sent = false;
+        if (s_stop_tries >= RECORD_TRIES) {
+            ESP_LOGE(TAG, "Recording could not be stopped");
+        }
+        return;   /* service() retries while the hold is on */
+    }
     if (s_restart != RESTART_NONE) {
         if (s_restart_tries >= RECORD_TRIES) {
             ESP_LOGE(TAG, "Recording could not be stopped; preset applies next time");
@@ -799,6 +821,12 @@ static void on_response(const uint8_t *v, uint16_t len)
         s_preset_applied = true;
         break;
     case CMD_SHUTTER:
+        if (s_stop_sent) {
+            s_stop_sent = false;
+            s_encoding = false;
+            ESP_LOGI(TAG, "Recording stopped");
+            break;
+        }
         if (s_restart == RESTART_STOP) {
             s_restart = RESTART_WAIT_IDLE;
             s_restart_tries = 0;
@@ -847,16 +875,38 @@ static void run_next(void)
     } else if (atomic_load(&s_preset_sel) >= 0 && !s_preset_applied &&
                atomic_load(&s_preset_sel) != atomic_load(&s_active_preset)) {
         send_load_preset(atomic_load(&s_preset_sel));
+    } else if (atomic_load(&s_manual_hold)) {
+        return;   /* stopped by hand (DI0): primed, waiting for the button */
     } else {
         s_preset_applied = true;   /* nothing to load: the camera's preset */
         send_shutter_on();
     }
 }
 
-/* Preset change and restart steps, then the start steps. Runs from
-   tick() and, without waiting for the next tick, from kick(). */
+/* DI0 toggle, preset change and restart steps, then the start steps.
+   Runs from tick() and, without waiting for the next tick, from kick(). */
 static void service(void)
 {
+    if (atomic_exchange(&s_toggle_req, false)) {
+        if (!s_ready || !s_rec_checked) {
+            ESP_LOGI(TAG, "DI0 toggle ignored: camera not ready");
+        } else if (s_encoding ||
+                   (!atomic_load(&s_manual_hold) && !s_recorded)) {
+            /* Recording, or on its way there: stop and stay stopped. */
+            ESP_LOGI(TAG, "DI0: stop recording");
+            atomic_store(&s_manual_hold, true);
+            s_stop_tries = 0;
+            s_restart = RESTART_NONE;
+        } else {
+            /* Stopped (held, or stopped on the camera): start again. */
+            ESP_LOGI(TAG, "DI0: start recording");
+            atomic_store(&s_manual_hold, false);
+            s_recorded = false;
+            s_record_tries = 0;
+            s_preset_applied = false;
+            s_preset_tries = 0;
+        }
+    }
     if (atomic_exchange(&s_preset_dirty, false)) {
         s_preset_applied = false;
         s_preset_tries = 0;
@@ -872,8 +922,13 @@ static void service(void)
             s_time_done = true;
         }
     }
+    if (atomic_load(&s_manual_hold) && s_encoding && s_pending == 0 &&
+        s_restart == RESTART_NONE && !s_stop_sent &&
+        s_stop_tries < RECORD_TRIES) {
+        send_shutter_off(true);
+    }
     if (s_restart == RESTART_STOP && s_pending == 0) {
-        send_shutter_off();
+        send_shutter_off(false);
     } else if (s_restart == RESTART_WAIT_IDLE && s_pending == 0) {
         if (!s_encoding) {
             /* Idle: the start steps load the preset and start recording
@@ -1116,6 +1171,10 @@ static void reset_link(void)
     s_rec_checked = false;
     s_recorded = false;
     s_encoding = false;
+    atomic_store(&s_manual_hold, false);
+    atomic_store(&s_toggle_req, false);
+    s_stop_sent = false;
+    s_stop_tries = 0;
     atomic_store(&s_state, GOPRO_NONE);
     s_record_tries = 0;
     s_record_hold = ble_npl_time_get();
@@ -1363,6 +1422,17 @@ int32_t ble_gopro_preset_selected(void)
 uint32_t ble_gopro_presets_gen(void)
 {
     return atomic_load(&s_presets_gen);
+}
+
+void ble_gopro_toggle_recording(void)
+{
+    atomic_store(&s_toggle_req, true);
+    kick(0);   /* act now, not at the next tick */
+}
+
+bool ble_gopro_recording_held(void)
+{
+    return atomic_load(&s_manual_hold);
 }
 
 void ble_gopro_select_preset(int32_t id)

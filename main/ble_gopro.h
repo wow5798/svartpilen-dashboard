@@ -9,8 +9,9 @@
  * it scans for a GoPro (control service 0xFEA6), pairs with the first
  * one it finds and remembers it, and on every connection asks for the
  * preset list, loads the preset chosen on the settings screen and
- * starts recording. Recording is never stopped by this module except
- * to change the preset; the camera stops when the bike's power goes.
+ * starts recording. Recording is stopped by this module only to change
+ * the preset or from the DI0 toggle on the settings screen; otherwise
+ * the camera stops when the bike's power goes.
  *
  * ble_gopro_on_sync() is called from the BLE sync callback (the own
  * address type is only known there). All other entry points are safe
@@ -51,6 +52,15 @@ int32_t ble_gopro_preset_active(void);
    recording starts, or by restarting a recording in progress. */
 int32_t ble_gopro_preset_selected(void);
 void ble_gopro_select_preset(int32_t id);
+
+/* DI0 on the settings screen: flips recording. While recording (or on
+   its way there) it stops and holds recording off; while stopped it
+   starts again with the chosen preset. The hold is per connection: a
+   reconnect records as usual. Safe to call from any task. */
+void ble_gopro_toggle_recording(void);
+
+/* True while recording is held off by the DI0 toggle. */
+bool ble_gopro_recording_held(void);
 
 /* Forgets the remembered camera (address, bond and preset choice) and
    rescans, so the next GoPro found pairs as new. Returns false when no
