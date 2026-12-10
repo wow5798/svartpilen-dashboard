@@ -54,6 +54,8 @@ static const char *TAG = "svartpilen_ui";
 #define C_GREEN       0x16C75B
 #define C_YELLOW      0xF2C313
 #define C_RED         0xF04444
+#define C_REC         0xC00A0A   /* GoPro recording badge: deeper red */
+#define C_LINKED      0x0A7A32   /* GoPro connected badge: deeper green */
 #define C_BAR_OFF     0x263441
 
 #define LCD_W 800
@@ -797,14 +799,20 @@ static bool is_fresh(uint32_t now_ms, uint32_t last_rx_ms, uint32_t timeout_ms)
 
 /* Header badge: the GoPro while CAN is listening (normal), the CAN state
    otherwise (offline / error / bus off). GoPro: dim when not connected,
-   white when connected, red background while recording. */
+   white on green when connected, white on red while recording. */
 static void apply_can_status(can_bus_state_t state)
 {
     if (state == CAN_BUS_LISTENING) {
         const ble_gopro_state_t gopro = ble_gopro_state();
-        lv_label_set_text(can_status_label, "GoPro");
+        /* 20 px caps (y+1..y+16) centred on the header line y=24. */
+        lv_label_set_text(can_status_label, "GOPRO");
+        lv_obj_set_style_text_font(can_status_label, &lv_font_dinish_semibold_20,
+                                   LV_PART_MAIN);
+        lv_obj_set_y(can_status_label, 15);
         lv_obj_set_style_bg_color(can_status_box,
-                                  lv_color_hex(gopro == GOPRO_RECORDING ? C_RED : C_PANEL),
+                                  lv_color_hex(gopro == GOPRO_RECORDING   ? C_REC
+                                               : gopro == GOPRO_CONNECTED ? C_LINKED
+                                                                          : C_PANEL),
                                   LV_PART_MAIN);
         lv_obj_set_style_text_color(can_status_label,
                                     lv_color_hex(gopro >= GOPRO_CONNECTED ? C_TEXT : C_LINE),
@@ -835,6 +843,9 @@ static void apply_can_status(can_bus_state_t state)
     }
 
     lv_label_set_text(can_status_label, text);
+    lv_obj_set_style_text_font(can_status_label, &lv_font_dinish_semibold_14,
+                               LV_PART_MAIN);
+    lv_obj_set_y(can_status_label, 17);
     lv_obj_set_style_bg_color(can_status_box, lv_color_hex(color), LV_PART_MAIN);
     lv_obj_set_style_text_color(can_status_label,
                                 lv_color_hex(text_color), LV_PART_MAIN);

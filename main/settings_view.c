@@ -18,7 +18,10 @@ LV_FONT_DECLARE(lv_font_dinish_semibold_28);
 #define C_LINE   0x40505F
 #define C_ORANGE 0xF58212
 #define C_YELLOW 0xF2C313
+#define C_GREEN  0x16C75B
 #define C_RED    0xF04444
+#define C_REC    0xC00A0A   /* GoPro recording badge, as on the dashboard */
+#define C_LINKED 0x0A7A32   /* GoPro connected badge: deeper green */
 
 static lv_obj_t *s_back;
 static void (*s_screenshot)(void);
@@ -29,6 +32,7 @@ static lv_obj_t *s_note;
 static lv_obj_t *s_mode_btn[GOPRO_MODE_COUNT];
 static lv_obj_t *s_mode_title[GOPRO_MODE_COUNT];
 static lv_obj_t *s_confirm;
+static lv_obj_t *s_forget;           /* green border while connected */
 
 static const char *const MODE_TITLE[GOPRO_MODE_COUNT] = {
     "30 FPS - HDR",
@@ -77,23 +81,29 @@ static void refresh_modes(void)
 static void refresh(void)
 {
     const ble_gopro_state_t st = ble_gopro_state();
-    const char *text = "GOPRO: NOT CONNECTED";
-    uint32_t color = C_MUTED;
-    if (st == GOPRO_CONNECTING) {
-        text = "GOPRO: CONNECTING";
-        color = C_YELLOW;
-    } else if (st == GOPRO_CONNECTED) {
-        text = "GOPRO: CONNECTED";
+    /* Same badge as the dashboard header: dim when not connected, white
+       on green when connected, white on red while recording. */
+    uint32_t bg = C_PANEL;
+    uint32_t color = C_LINE;
+    if (st == GOPRO_CONNECTED) {
+        bg = C_LINKED;
         color = C_TEXT;
     } else if (st == GOPRO_RECORDING) {
-        text = "GOPRO: RECORDING";
-        color = C_RED;
+        bg = C_REC;
+        color = C_TEXT;
     }
-    lv_label_set_text(s_status, text);
+    lv_obj_set_style_bg_color(s_status, lv_color_hex(bg), LV_PART_MAIN);
     lv_obj_set_style_text_color(s_status, lv_color_hex(color), LV_PART_MAIN);
     lv_label_set_text(s_note, st == GOPRO_RECORDING
-                                  ? "RECORDING: THE MODE APPLIES AT THE NEXT START"
+                                  ? "RECORDING: A NEW MODE RESTARTS THE RECORDING"
+                              : st == GOPRO_CONNECTED
+                                  ? "STOPPED: A NEW MODE STARTS RECORDING"
                                   : "THE MODE APPLIES BEFORE RECORDING STARTS");
+    /* FORGET GOPRO: green border while a camera is connected. */
+    const bool linked = st == GOPRO_CONNECTED || st == GOPRO_RECORDING;
+    lv_obj_set_style_border_color(s_forget, lv_color_hex(linked ? C_GREEN : C_LINE),
+                                  LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_forget, linked ? 2 : 1, LV_PART_MAIN);
     refresh_modes();
 }
 
@@ -260,14 +270,21 @@ lv_obj_t *settings_view_create(lv_obj_t *back_screen, void (*screenshot)(void))
 
     make_text(screen, "SETTINGS", 28, 24, 300, 36, &lv_font_dinish_bold_28,
               C_TEXT, LV_TEXT_ALIGN_LEFT);
-    s_status = make_text(screen, "", 422, 32, 350, 22,
-                         &lv_font_dinish_semibold_16, C_MUTED,
-                         LV_TEXT_ALIGN_RIGHT);
+    /* GoPro badge, as on the dashboard (104 x 28, centred on the title's
+       caps at y=36; 20 px caps start 1 px below the label top). */
+    s_status = make_text(screen, "GOPRO", 668, 22, 104, 28,
+                         &lv_font_dinish_semibold_20, C_LINE,
+                         LV_TEXT_ALIGN_CENTER);
+    lv_obj_set_style_bg_opa(s_status, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_status, lv_color_hex(C_PANEL), LV_PART_MAIN);
+    lv_obj_set_style_radius(s_status, 14, LV_PART_MAIN);
+    lv_obj_set_style_pad_top(s_status, 5, LV_PART_MAIN);
 
     /* GoPro camera: forget the remembered one. */
     make_text(screen, "GOPRO CAMERA", 28, 80, 300, 26,
               &lv_font_dinish_semibold_20, C_MUTED, LV_TEXT_ALIGN_LEFT);
     lv_obj_t *forget = make_button(screen, 28, 112, 364, 76, forget_button_event, NULL);
+    s_forget = forget;
     make_text(forget, "FORGET GOPRO", 20, 13, 324, 26,
               &lv_font_dinish_semibold_20, C_TEXT, LV_TEXT_ALIGN_LEFT);
     make_text(forget, "DELETE THE REMEMBERED CAMERA", 20, 45, 324, 20,
