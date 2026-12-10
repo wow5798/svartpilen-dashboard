@@ -3,6 +3,7 @@
 
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 #include <time.h>
 
@@ -29,13 +30,24 @@ static const ble_uuid128_t UUID_QRY_RSP = GP_UUID(0x77);
 #define CMD_SHUTTER      0x01
 #define CMD_DATE_TIME    0x0D
 #define CMD_PRESET_GROUP 0x3E
+#define CMD_LOAD_PRESET  0x40
 #define PRESET_GROUP_VIDEO 1000
 #define QRY_STATUS       0x13   /* get status values */
 #define STATUS_ENCODING  10     /* 1 = recording */
 
+/* Preset status is a protobuf message on the query channel:
+   [length][feature 0xF5][action][protobuf]. Asking sets
+   use_constant_setting_ids so the setting ids in the reply are the
+   functional ones (2 = resolution, 3 = fps). */
+#define PROTO_FEATURE_QUERY   0xF5
+#define PROTO_GET_PRESET_STATUS 0x72
+#define PROTO_PRESET_STATUS_RSP 0xF2
+#define PROTO_PRESET_MODIFIED   0xF3
+
 #define NVS_NAMESPACE "gopro"
 #define NVS_KEY_ADDR  "addr"
-#define NVS_KEY_MODE  "mode"
+#define NVS_KEY_MODE  "mode"    /* legacy fixed-mode selection, unused */
+#define NVS_KEY_PRESET "preset"
 
 #define TICK_MS          1000
 #define KEEPALIVE_TICKS  3      /* Open GoPro: keep-alive every 3 s */
@@ -72,24 +84,28 @@ static bool s_ready;                /* notifications enabled */
 static bool s_rec_checked;          /* recording state asked */
 static bool s_recorded;             /* recording (already, or started) */
 static atomic_int s_state;          /* ble_gopro_state_t, for the screen */
-static atomic_int s_mode_sel = -1;  /* settings-screen mode, -1 = none */
-static atomic_bool s_mode_dirty;    /* selection changed: apply it again */
-static bool s_mode_applied;         /* mode written on this connection */
-static int s_mode_step;             /* next setting of the mode to write */
-static bool s_mode_alt;             /* current step uses its fallback */
-static bool s_mode_retried;         /* current step was sent again once */
-static ble_npl_time_t s_mode_hold;  /* no setting before this time */
-static bool s_set_inflight;         /* a setting write waits for its reply */
-static uint8_t s_set_id;            /* ... its setting id */
-static int s_set_ticks;             /* ... ticks since it was sent */
 static bool s_encoding;             /* last polled recording state */
-/* Mode changed while recording: stop, wait until the camera is idle,
-   write the mode, start again (the normal start steps). */
+
+/* Camera presets (the video group), fetched once per connection. */
+static atomic_int s_preset_sel = -1; /* chosen preset id, -1 = camera's own */
+static atomic_bool s_preset_dirty;   /* selection changed: apply it again */
+static bool s_preset_applied;        /* chosen preset loaded this connection */
+static int s_preset_tries;
+typedef enum { PSTAT_NONE, PSTAT_SENT, PSTAT_DONE, PSTAT_FAILED } pstat_t;
+static pstat_t s_pstat;              /* preset status fetch, this connection */
+static int s_pstat_ticks;
+static gopro_preset_info_t s_presets[GOPRO_PRESETS_MAX];
+static atomic_int s_preset_count;
+static atomic_int s_active_preset = -1; /* video group's active preset id */
+static atomic_uint s_presets_gen;       /* bumps when the list changes */
+
+/* Preset changed while recording: stop, wait until the camera is idle,
+   load the preset, start again (the normal start steps). */
 typedef enum { RESTART_NONE, RESTART_STOP, RESTART_WAIT_IDLE } restart_t;
 static restart_t s_restart;
 static int s_restart_tries;
 #define RECORD_PAUSE_MS 5000    /* after RECORD_TRIES refusals, then again */
-#define MODE_RETRY_MS   500     /* a rejected setting, sent again once */
+#define PRESET_TRIES    3       /* load-preset refusals before giving up */
 #define RESTART_POLL_MS 300     /* recording state while waiting for idle */
 #define RESTART_POLLS   30      /* ... about 10 s */
 static bool s_preset_done;
@@ -113,46 +129,302 @@ static void start_scan(void);
 static void run_next(void);
 static void kick(int ms);
 
-/* ---- shooting modes ---- */
+/* ---- camera presets ---- */
 
-/* Setting ids and values (Open GoPro spec): profiles 184 (Standard = 0,
-   HDR = 1), aspect ratio 108 (16:9 = 1), resolution 2 (1080 = 9, 4K = 1,
-   5.3K = 100), fps 3 (240 = 0, 120 = 1, 60 = 5, 30 = 8), lens 121
-   (Wide = 0, SuperView = 3), HyperSmooth 135 (AutoBoost = 4). Profiles
-   is written first so the explicit settings after it win. SuperView is
-   not offered at the high frame rates: where a mode has a fallback, the
-   Wide value is sent when the camera rejects SuperView. */
+/* Factory preset titles (EnumPresetTitle in the Open GoPro spec). A
+   preset the user named on the camera carries that name instead. */
+static const char *preset_title(int32_t title_id)
+{
+    switch (title_id) {
+    case 0: return "ACTIVITY";
+    case 1: return "STANDARD";
+    case 2: return "CINEMATIC";
+    case 3: case 13: return "PHOTO";
+    case 4: return "LIVE BURST";
+    case 5: return "BURST";
+    case 6: return "NIGHT";
+    case 7: case 16: return "TIME WARP";
+    case 8: return "TIME LAPSE";
+    case 9: return "NIGHT LAPSE";
+    case 10: return "VIDEO";
+    case 11: return "SLOMO";
+    case 14: return "PANORAMA";
+    case 19: return "AIR";
+    case 20: return "BIKE";
+    case 21: return "EPIC";
+    case 22: return "INDOOR";
+    case 23: return "MOTOR";
+    case 24: return "MOUNTED";
+    case 25: return "OUTDOOR";
+    case 26: return "POV";
+    case 27: return "SELFIE";
+    case 28: return "SKATE";
+    case 29: return "SNOW";
+    case 30: return "TRAIL";
+    case 31: return "TRAVEL";
+    case 32: return "WATER";
+    case 33: return "LOOPING";
+    case 34: return "STARS";
+    case 35: return "ACTION";
+    case 36: return "FOLLOW CAM";
+    case 37: return "SURF";
+    case 38: return "CITY";
+    case 39: return "SHAKY";
+    case 40: return "CHESTY";
+    case 41: return "HELMET";
+    default: return NULL;
+    }
+}
+
+#define TITLE_CUSTOM 18   /* EnumPresetTitle PRESET_TITLE_CUSTOM */
+
+/* Spec line from the preset's own settings: resolution (id 2) and fps
+   (id 3), constant ids as requested. Only the values verified against
+   the Open GoPro spec are named; anything else is left out. */
+static void preset_spec(char *out, size_t size, int32_t res, int32_t fps)
+{
+    const char *r = NULL;
+    const char *f = NULL;
+    switch (res) {
+    case 9: r = "1080"; break;
+    case 1: r = "4K"; break;
+    case 100: r = "5.3K"; break;
+    default: break;
+    }
+    switch (fps) {
+    case 0: f = "240"; break;
+    case 1: f = "120"; break;
+    case 5: f = "60"; break;
+    case 8: f = "30"; break;
+    default: break;
+    }
+    if (r != NULL && f != NULL) {
+        snprintf(out, size, "%s %s FPS", r, f);
+    } else if (r != NULL) {
+        snprintf(out, size, "%s", r);
+    } else if (f != NULL) {
+        snprintf(out, size, "%s FPS", f);
+    } else {
+        out[0] = '\0';
+    }
+}
+
+/* ---- minimal protobuf reader (varint + length-delimited only) ---- */
+
 typedef struct {
-    uint8_t id;
-    uint8_t value;
-    int8_t alt;   /* fallback value on rejection, -1 = none */
-} set_step_t;
+    const uint8_t *p;
+    const uint8_t *end;
+} pb_t;
 
-#define MODE_STEPS 6
-static const set_step_t MODE_TABLE[GOPRO_MODE_COUNT][MODE_STEPS] = {
-    /* 30 fps: HDR, 5.3K, SuperView */
-    { { 184, 1, -1 }, { 108, 1, -1 }, { 2, 100, -1 }, { 3, 8, -1 },
-      { 121, 3, -1 }, { 135, 4, -1 } },
-    /* 60 fps: HDR, 4K, SuperView, else Wide */
-    { { 184, 1, -1 }, { 108, 1, -1 }, { 2, 1, -1 }, { 3, 5, -1 },
-      { 121, 3, 0 }, { 135, 4, -1 } },
-    /* 120 fps: standard, 4K, SuperView, else Wide */
-    { { 184, 0, -1 }, { 108, 1, -1 }, { 2, 1, -1 }, { 3, 1, -1 },
-      { 121, 3, 0 }, { 135, 4, -1 } },
-    /* 240 fps: standard, 1080, SuperView, else Wide */
-    { { 184, 0, -1 }, { 108, 1, -1 }, { 2, 9, -1 }, { 3, 0, -1 },
-      { 121, 3, 0 }, { 135, 4, -1 } },
-};
+static bool pb_varint(pb_t *b, uint64_t *out)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < 10; i++) {
+        if (b->p >= b->end) {
+            return false;
+        }
+        const uint8_t c = *b->p++;
+        v |= (uint64_t)(c & 0x7F) << (7 * i);
+        if ((c & 0x80) == 0) {
+            *out = v;
+            return true;
+        }
+    }
+    return false;
+}
 
-static void load_mode(void)
+/* Reads one field header; for wire type 2, *len gets the byte count. */
+static bool pb_field(pb_t *b, uint32_t *num, uint32_t *wire, uint64_t *val)
+{
+    uint64_t tag;
+    if (!pb_varint(b, &tag)) {
+        return false;
+    }
+    *num = (uint32_t)(tag >> 3);
+    *wire = (uint32_t)(tag & 7);
+    switch (*wire) {
+    case 0:
+        return pb_varint(b, val);
+    case 2: {
+        uint64_t n;
+        if (!pb_varint(b, &n) || n > (uint64_t)(b->end - b->p)) {
+            return false;
+        }
+        *val = n;
+        return true;
+    }
+    case 1:
+        if (b->end - b->p < 8) return false;
+        *val = 0;
+        return true;
+    case 5:
+        if (b->end - b->p < 4) return false;
+        *val = 0;
+        return true;
+    default:
+        return false;
+    }
+}
+
+static bool pb_skip(pb_t *b, uint32_t wire, uint64_t val)
+{
+    switch (wire) {
+    case 0: return true;
+    case 2: b->p += (size_t)val; return b->p <= b->end;
+    case 1: b->p += 8; return b->p <= b->end;
+    case 5: b->p += 4; return b->p <= b->end;
+    default: return false;
+    }
+}
+
+/* Parses one Preset message into a list entry; false drops the preset. */
+static bool pb_preset(pb_t *b, gopro_preset_info_t *out)
+{
+    int32_t id = -1, title_id = -1, title_num = 0, res = -1, fps = -1;
+    bool visible = true;
+    char custom[sizeof(out->title)] = "";
+    while (b->p < b->end) {
+        uint32_t num, wire;
+        uint64_t val;
+        if (!pb_field(b, &num, &wire, &val)) {
+            return false;
+        }
+        if (wire == 2 && num == 7) {          /* setting_array */
+            pb_t sub = { b->p, b->p + (size_t)val };
+            int32_t sid = -1, sval = -1;
+            pb_t s = sub;
+            while (s.p < s.end) {
+                uint32_t n2, w2;
+                uint64_t v2;
+                if (!pb_field(&s, &n2, &w2, &v2)) {
+                    break;
+                }
+                if (w2 == 0 && n2 == 1) sid = (int32_t)v2;
+                else if (w2 == 0 && n2 == 2) sval = (int32_t)v2;
+                else if (!pb_skip(&s, w2, v2)) break;
+            }
+            if (sid == 2) res = sval;
+            else if (sid == 3) fps = sval;
+            b->p += (size_t)val;
+        } else if (wire == 2 && num == 10) {  /* custom_name */
+            size_t n = (size_t)val;
+            if (n >= sizeof(custom)) {
+                n = sizeof(custom) - 1;
+                /* do not split a UTF-8 sequence at the cut */
+                while (n > 0 && (b->p[n] & 0xC0) == 0x80) {
+                    n--;
+                }
+            }
+            memcpy(custom, b->p, n);
+            custom[n] = '\0';
+            b->p += (size_t)val;
+        } else if (wire == 0 && num == 1) {
+            id = (int32_t)val;
+            if (!pb_skip(b, wire, val)) return false;
+        } else if (wire == 0 && num == 3) {
+            title_id = (int32_t)val;
+            if (!pb_skip(b, wire, val)) return false;
+        } else if (wire == 0 && num == 4) {
+            title_num = (int32_t)val;
+            if (!pb_skip(b, wire, val)) return false;
+        } else if (wire == 0 && num == 11) {
+            visible = val != 0;
+            if (!pb_skip(b, wire, val)) return false;
+        } else if (!pb_skip(b, wire, val)) {
+            return false;
+        }
+    }
+    if (id < 0 || !visible) {
+        return false;
+    }
+    out->id = id;
+    if (custom[0] != '\0') {
+        snprintf(out->title, sizeof(out->title), "%s", custom);
+    } else if (title_id == TITLE_CUSTOM) {
+        if (title_num > 0) {
+            snprintf(out->title, sizeof(out->title), "CUSTOM %d", (int)title_num);
+        } else {
+            snprintf(out->title, sizeof(out->title), "CUSTOM");
+        }
+    } else {
+        const char *t = preset_title(title_id);
+        snprintf(out->title, sizeof(out->title), "%s", t != NULL ? t : "PRESET");
+    }
+    preset_spec(out->spec, sizeof(out->spec), res, fps);
+    return true;
+}
+
+/* Parses a NotifyPresetStatus payload (without the feature/action
+   bytes) and replaces the stored video-group preset list. */
+static void parse_preset_status(const uint8_t *data, size_t len)
+{
+    gopro_preset_info_t found[GOPRO_PRESETS_MAX];
+    int count = 0;
+    int32_t active = -1;
+    pb_t b = { data, data + len };
+    while (b.p < b.end) {
+        uint32_t num, wire;
+        uint64_t val;
+        if (!pb_field(&b, &num, &wire, &val)) {
+            break;
+        }
+        if (wire != 2 || num != 1) {          /* preset_group_array */
+            if (!pb_skip(&b, wire, val)) break;
+            continue;
+        }
+        pb_t g = { b.p, b.p + (size_t)val };
+        b.p += (size_t)val;
+        int32_t group_id = -1;
+        int32_t group_active = -1;
+        gopro_preset_info_t group_presets[GOPRO_PRESETS_MAX];
+        int group_count = 0;
+        while (g.p < g.end) {
+            uint32_t n2, w2;
+            uint64_t v2;
+            if (!pb_field(&g, &n2, &w2, &v2)) {
+                break;
+            }
+            if (w2 == 2 && n2 == 2) {         /* preset_array */
+                pb_t p = { g.p, g.p + (size_t)v2 };
+                gopro_preset_info_t entry;
+                if (pb_preset(&p, &entry) && group_count < GOPRO_PRESETS_MAX) {
+                    group_presets[group_count++] = entry;
+                }
+                g.p += (size_t)v2;
+            } else if (w2 == 0 && n2 == 1) {
+                group_id = (int32_t)v2;
+            } else if (w2 == 0 && n2 == 7) {
+                group_active = (int32_t)v2;
+            } else if (!pb_skip(&g, w2, v2)) {
+                break;
+            }
+        }
+        if (group_id == PRESET_GROUP_VIDEO) {
+            memcpy(found, group_presets, sizeof(group_presets));
+            count = group_count;
+            active = group_active;
+        }
+    }
+    memcpy(s_presets, found, sizeof(found));
+    atomic_store(&s_preset_count, count);
+    atomic_store(&s_active_preset, (int)active);
+    atomic_fetch_add(&s_presets_gen, 1);
+    ESP_LOGI(TAG, "Presets: %d in the video group, active %d", count, (int)active);
+    for (int i = 0; i < count; i++) {
+        ESP_LOGI(TAG, "  preset %d: %s (%s)", (int)found[i].id, found[i].title,
+                 found[i].spec);
+    }
+}
+
+static void load_selection(void)
 {
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
         return;
     }
-    uint8_t mode = 0;
-    if (nvs_get_u8(h, NVS_KEY_MODE, &mode) == ESP_OK && mode < GOPRO_MODE_COUNT) {
-        atomic_store(&s_mode_sel, (int)mode);
+    int32_t preset = -1;
+    if (nvs_get_i32(h, NVS_KEY_PRESET, &preset) == ESP_OK && preset >= 0) {
+        atomic_store(&s_preset_sel, (int)preset);
     }
     nvs_close(h);
 }
@@ -279,9 +551,40 @@ static void send_shutter_on(void)
 static void send_shutter_off(void)
 {
     static const uint8_t packet[] = { 3, CMD_SHUTTER, 1, 0 };
-    ESP_LOGI(TAG, "Stopping recording to change the mode");
+    ESP_LOGI(TAG, "Stopping recording to change the preset");
     s_restart_tries++;
     send_command(packet, sizeof(packet));
+}
+
+static void send_load_preset(int32_t id)
+{
+    const uint8_t packet[] = {
+        6, CMD_LOAD_PRESET, 4,
+        (uint8_t)(id >> 24), (uint8_t)(id >> 16), (uint8_t)(id >> 8),
+        (uint8_t)id,
+    };
+    ESP_LOGI(TAG, "Loading preset %d", (int)id);
+    s_preset_tries++;
+    send_command(packet, sizeof(packet));
+}
+
+/* Asks for the preset status (protobuf on the query channel). The
+   reply is reassembled by pstat_feed(); it does not use s_pending. */
+static void send_preset_status_query(void)
+{
+    static const uint8_t packet[] = {
+        4, PROTO_FEATURE_QUERY, PROTO_GET_PRESET_STATUS, 0x18, 0x01,
+    };
+    const int rc = ble_gattc_write_flat(s_conn, s_qry.val, packet,
+                                        sizeof(packet), on_write,
+                                        (void *)(uintptr_t)PROTO_GET_PRESET_STATUS);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "Preset status query not sent: rc=%d", rc);
+        s_pstat = PSTAT_FAILED;
+        return;
+    }
+    s_pstat = PSTAT_SENT;
+    s_pstat_ticks = 0;
 }
 
 static void send_keepalive(void)
@@ -292,84 +595,107 @@ static void send_keepalive(void)
                          (void *)(uintptr_t)0x5B);
 }
 
-static void mode_step_advance(bool ok)
+/* ---- preset status reply reassembly ---- */
+
+/* The reply is fragmented with the general packet header: a first
+   packet carries a 5-bit length (type 0), a 13-bit length (type 1) or
+   a 16-bit length (type 2); continuation packets have bit 7 set. */
+#define PSTAT_BUF_MAX 2048
+static uint8_t s_pstat_buf[PSTAT_BUF_MAX];
+static uint16_t s_pstat_len;    /* bytes accumulated */
+static uint16_t s_pstat_want;   /* message length from the header */
+static bool s_pstat_open;       /* a fragmented message is in progress */
+
+static void pstat_complete(void)
 {
-    const int sel = atomic_load(&s_mode_sel);
-    if (sel < 0 || sel >= GOPRO_MODE_COUNT) {
-        s_mode_applied = true;
-        return;
+    if (s_pstat_len >= 2 && s_pstat_buf[0] == PROTO_FEATURE_QUERY &&
+        (s_pstat_buf[1] == PROTO_PRESET_STATUS_RSP ||
+         s_pstat_buf[1] == PROTO_PRESET_MODIFIED)) {
+        parse_preset_status(s_pstat_buf + 2, s_pstat_len - 2);
+        if (s_pstat == PSTAT_SENT) {
+            s_pstat = PSTAT_DONE;
+        }
+    } else {
+        ESP_LOGW(TAG, "Preset status reply: unexpected %u bytes", s_pstat_len);
+        if (s_pstat == PSTAT_SENT) {
+            s_pstat = PSTAT_FAILED;
+        }
     }
-    const set_step_t *step = &MODE_TABLE[sel][s_mode_step];
-    if (!ok && !s_mode_retried) {
-        /* Often rejected just after a stop or another setting: the same
-           value once more, 0.5 s later. */
-        s_mode_retried = true;
-        s_mode_hold = ble_npl_time_get() + ble_npl_time_ms_to_ticks32(MODE_RETRY_MS);
-        kick(MODE_RETRY_MS);
-        return;
-    }
-    if (!ok && step->alt >= 0 && !s_mode_alt) {
-        s_mode_alt = true;   /* retry this step with the fallback value */
-        return;
-    }
-    if (!ok) {
-        ESP_LOGW(TAG, "Mode setting %u not applied", step->id);
-    }
-    s_mode_step++;
-    s_mode_alt = false;
-    s_mode_retried = false;
-    if (s_mode_step >= MODE_STEPS) {
-        s_mode_applied = true;
-        ESP_LOGI(TAG, "Mode %d applied", sel);
-    }
+    s_pstat_open = false;
+    s_pstat_len = 0;
+    run_next();
 }
 
-static void send_setting(uint8_t id, uint8_t value)
+/* Feeds one query-channel notification. Returns true when the packet
+   belonged to a protobuf message (not a TLV status reply). */
+static bool pstat_feed(const uint8_t *v, uint16_t len)
 {
-    const uint8_t packet[] = { 3, id, 1, value };
-    const int rc = ble_gattc_write_flat(s_conn, s_set.val, packet,
-                                        sizeof(packet), on_write,
-                                        (void *)(uintptr_t)id);
-    if (rc != 0) {
-        ESP_LOGW(TAG, "Setting %u not sent: rc=%d", id, rc);
-        mode_step_advance(false);
-        return;
+    if (len == 0) {
+        return false;
     }
-    s_set_inflight = true;
-    s_set_id = id;
-    s_set_ticks = 0;
-}
-
-/* Writes the selected mode's settings, one per response. Only while the
-   camera is idle: settings are never sent to a recording camera. */
-static void mode_drive(void)
-{
-    const int sel = atomic_load(&s_mode_sel);
-    /* After the video preset group: loading it afterwards would replace
-       the settings just written. */
-    if (!s_ready || sel < 0 || s_mode_applied || !s_rec_checked ||
-        s_recorded || !s_preset_done || s_pending != 0 || s_set_inflight ||
-        (int32_t)(ble_npl_time_get() - s_record_hold) < 0 ||
-        (int32_t)(ble_npl_time_get() - s_mode_hold) < 0) {
-        return;
+    if ((v[0] & 0x80) != 0) {                 /* continuation packet */
+        if (!s_pstat_open) {
+            return false;
+        }
+        if (s_pstat_len + len - 1 <= PSTAT_BUF_MAX) {
+            memcpy(s_pstat_buf + s_pstat_len, v + 1, len - 1);
+            s_pstat_len += len - 1;
+        } else {
+            s_pstat_open = false;             /* too large: drop it */
+            s_pstat_len = 0;
+            if (s_pstat == PSTAT_SENT) {
+                s_pstat = PSTAT_FAILED;
+            }
+            return true;
+        }
+        if (s_pstat_len >= s_pstat_want) {
+            pstat_complete();
+        }
+        return true;
     }
-    const set_step_t *step = &MODE_TABLE[sel][s_mode_step];
-    send_setting(step->id, s_mode_alt ? (uint8_t)step->alt : step->value);
-}
-
-static void on_set_response(const uint8_t *v, uint16_t len)
-{
-    /* Settings response: length, setting id, status. */
-    if (len < 3 || (v[0] & 0xE0) != 0 || !s_set_inflight || v[1] != s_set_id) {
-        return;
+    const uint8_t hdr = (v[0] & 0x60) >> 5;
+    if (hdr == 0) {
+        /* A complete short message: ours only if it is protobuf. */
+        if (len >= 3 && v[1] == PROTO_FEATURE_QUERY) {
+            if (len - 1 <= PSTAT_BUF_MAX) {
+                memcpy(s_pstat_buf, v + 1, len - 1);
+                s_pstat_len = len - 1;
+                pstat_complete();
+            }
+            return true;
+        }
+        return false;                         /* a TLV status reply */
     }
-    s_set_inflight = false;
-    if (v[2] != 0) {
-        ESP_LOGW(TAG, "Setting %u: status %u", v[1], v[2]);
+    uint16_t want;
+    uint16_t head;
+    if (hdr == 1) {                           /* 13-bit length */
+        if (len < 2) return true;
+        want = (uint16_t)(((v[0] & 0x1F) << 8) | v[1]);
+        head = 2;
+    } else if (hdr == 2) {                    /* 16-bit length */
+        if (len < 3) return true;
+        want = (uint16_t)((v[1] << 8) | v[2]);
+        head = 3;
+    } else {
+        return false;
     }
-    mode_step_advance(v[2] == 0);
-    mode_drive();   /* the next setting, or */
-    run_next();     /* the shutter once the mode is written */
+    s_pstat_want = want;
+    s_pstat_len = 0;
+    s_pstat_open = true;
+    if (len - head <= PSTAT_BUF_MAX) {
+        memcpy(s_pstat_buf, v + head, len - head);
+        s_pstat_len = len - head;
+    } else {
+        s_pstat_open = false;
+        if (s_pstat == PSTAT_SENT) {
+            s_pstat = PSTAT_FAILED;
+        }
+        return true;
+    }
+    if (s_pstat_len >= s_pstat_want) {
+        pstat_complete();
+    }
+    return true;
 }
 
 /* A step failed (error status or no response): retry on the next tick
@@ -378,10 +704,20 @@ static void step_failed(uint8_t id)
 {
     if (s_restart != RESTART_NONE) {
         if (s_restart_tries >= RECORD_TRIES) {
-            ESP_LOGE(TAG, "Recording could not be stopped; mode applies next time");
+            ESP_LOGE(TAG, "Recording could not be stopped; preset applies next time");
             s_restart = RESTART_NONE;
         }
         return;   /* retried on the next tick */
+    }
+    if (id == CMD_LOAD_PRESET) {
+        /* A preset the camera no longer has must not block recording:
+           a few tries, then start with the camera's own preset. */
+        if (s_preset_tries >= PRESET_TRIES) {
+            ESP_LOGW(TAG, "Preset %d not loaded; using the camera's preset",
+                     atomic_load(&s_preset_sel));
+            s_preset_applied = true;
+        }
+        return;
     }
     if (id == CMD_DATE_TIME && s_time_tries >= TIME_TRIES) {
         ESP_LOGW(TAG, "Date/time not accepted; giving up for this connection");
@@ -439,6 +775,12 @@ static void on_response(const uint8_t *v, uint16_t len)
     case CMD_PRESET_GROUP:
         s_preset_done = true;
         break;
+    case CMD_LOAD_PRESET:
+        ESP_LOGI(TAG, "Preset %d active", atomic_load(&s_preset_sel));
+        atomic_store(&s_active_preset, atomic_load(&s_preset_sel));
+        atomic_fetch_add(&s_presets_gen, 1);
+        s_preset_applied = true;
+        break;
     case CMD_SHUTTER:
         if (s_restart == RESTART_STOP) {
             s_restart = RESTART_WAIT_IDLE;
@@ -453,14 +795,14 @@ static void on_response(const uint8_t *v, uint16_t len)
     default:
         break;
     }
-    mode_drive();
     run_next();
 }
 
 /* Next step: the recording state first. While recording nothing is sent
    (setting the time then stopped the recording). Otherwise the time,
    waiting up to CLOCK_WAIT_TICKS for the iPhone's clock (skipped if it
-   does not come), then the video preset and the shutter. */
+   does not come), then the video preset group, the preset list, the
+   chosen preset, and the shutter. */
 static void run_next(void)
 {
     if (!s_ready || s_pending != 0 || s_restart != RESTART_NONE) {
@@ -478,29 +820,33 @@ static void run_next(void)
         return;   /* pausing after refusals; tick() calls again */
     } else if (!s_preset_done) {
         send_preset_video();
-    } else if (atomic_load(&s_mode_sel) >= 0 && !s_mode_applied) {
-        return;   /* mode_drive() writes the mode before recording starts */
+    } else if (s_pstat == PSTAT_NONE) {
+        send_preset_status_query();
+    } else if (s_pstat == PSTAT_SENT) {
+        return;   /* the reply (or its timeout) calls again */
+    } else if (atomic_load(&s_preset_sel) >= 0 && !s_preset_applied &&
+               atomic_load(&s_preset_sel) != atomic_load(&s_active_preset)) {
+        send_load_preset(atomic_load(&s_preset_sel));
     } else {
+        s_preset_applied = true;   /* nothing to load: the camera's preset */
         send_shutter_on();
     }
 }
 
-/* Mode change and restart steps, then the start steps. Runs from tick()
-   and, without waiting for the next tick, from kick(). */
+/* Preset change and restart steps, then the start steps. Runs from
+   tick() and, without waiting for the next tick, from kick(). */
 static void service(void)
 {
-    if (atomic_exchange(&s_mode_dirty, false)) {
-        s_mode_applied = false;
-        s_mode_step = 0;
-        s_mode_alt = false;
-        s_mode_retried = false;
+    if (atomic_exchange(&s_preset_dirty, false)) {
+        s_preset_applied = false;
+        s_preset_tries = 0;
         if (s_ready && s_recorded && s_encoding) {
             s_restart = RESTART_STOP;
             s_restart_tries = 0;
         } else if (s_ready && s_rec_checked && s_recorded && s_restart == RESTART_NONE) {
-            /* Recording was stopped (by the rider): the start steps write
-               the new mode and start recording with it. */
-            ESP_LOGI(TAG, "Not recording; applying the new mode and starting");
+            /* Recording was stopped (by the rider): the start steps load
+               the new preset and start recording with it. */
+            ESP_LOGI(TAG, "Not recording; applying the new preset and starting");
             s_recorded = false;
             s_record_tries = 0;
             s_time_done = true;
@@ -510,22 +856,21 @@ static void service(void)
         send_shutter_off();
     } else if (s_restart == RESTART_WAIT_IDLE && s_pending == 0) {
         if (!s_encoding) {
-            /* Idle: the start steps write the mode and start recording
+            /* Idle: the start steps load the preset and start recording
                (the time is left as it is: set at the first start). */
-            ESP_LOGI(TAG, "Stopped; applying the new mode");
+            ESP_LOGI(TAG, "Stopped; applying the new preset");
             s_restart = RESTART_NONE;
             s_recorded = false;
             s_record_tries = 0;
             s_time_done = true;
         } else if (++s_restart_tries > RESTART_POLLS) {
-            ESP_LOGE(TAG, "Camera still recording; mode applies next time");
+            ESP_LOGE(TAG, "Camera still recording; preset applies next time");
             s_restart = RESTART_NONE;
         } else {
             static const uint8_t q[] = { 2, QRY_STATUS, STATUS_ENCODING };
             send_to(s_qry.val, q, sizeof(q));
         }
     }
-    mode_drive();
     run_next();
 }
 
@@ -557,7 +902,7 @@ static void tick(struct ble_npl_event *ev)
         ble_gap_terminate(s_conn, BLE_ERR_REM_USER_CONN_TERM);
         return;
     }
-    if (s_ready && !s_set_inflight && s_tick % KEEPALIVE_TICKS == 0) {
+    if (s_ready && s_tick % KEEPALIVE_TICKS == 0) {
         send_keepalive();
         /* Poll the recording state for the screen once the start steps
            are done (it never restarts a recording by itself). */
@@ -575,10 +920,11 @@ static void tick(struct ble_npl_event *ev)
         s_pending = 0;
         step_failed(id);
     }
-    if (s_set_inflight && ++s_set_ticks >= RSP_TIMEOUT_TICKS) {
-        ESP_LOGW(TAG, "Setting %u: no response", s_set_id);
-        s_set_inflight = false;
-        mode_step_advance(false);
+    if (s_pstat == PSTAT_SENT && ++s_pstat_ticks >= RSP_TIMEOUT_TICKS) {
+        ESP_LOGW(TAG, "Preset status: no response");
+        s_pstat = PSTAT_FAILED;
+        s_pstat_open = false;
+        s_pstat_len = 0;
     }
     service();
     ble_npl_callout_reset(&s_tick_co, ble_npl_time_ms_to_ticks32(TICK_MS));
@@ -758,11 +1104,16 @@ static void reset_link(void)
     s_time_tries = 0;
     s_pending = 0;
     s_tick = 0;
-    s_mode_applied = false;
-    s_mode_step = 0;
-    s_mode_alt = false;
-    s_mode_retried = false;
-    s_set_inflight = false;
+    s_preset_applied = false;
+    s_preset_tries = 0;
+    s_pstat = PSTAT_NONE;
+    s_pstat_open = false;
+    s_pstat_len = 0;
+    if (atomic_load(&s_preset_count) != 0) {
+        atomic_store(&s_preset_count, 0);
+        atomic_fetch_add(&s_presets_gen, 1);
+    }
+    atomic_store(&s_active_preset, -1);
     s_restart = RESTART_NONE;
 }
 
@@ -899,18 +1250,28 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_NOTIFY_RX:
         if (event->notify_rx.om != NULL &&
-            (event->notify_rx.attr_handle == s_cmd_rsp.val ||
-             event->notify_rx.attr_handle == s_qry_rsp.val ||
-             event->notify_rx.attr_handle == s_set_rsp.val)) {
+            event->notify_rx.attr_handle == s_qry_rsp.val) {
+            /* Query channel: TLV status replies and the fragmented
+               protobuf preset status share it. */
+            static uint8_t v[512];
+            uint16_t len = 0;
+            if (ble_hs_mbuf_to_flat(event->notify_rx.om, v, sizeof(v), &len) == 0) {
+                ESP_LOG_BUFFER_HEX_LEVEL(TAG, v, len, ESP_LOG_DEBUG);
+                if (!pstat_feed(v, len)) {
+                    on_response(v, len);
+                }
+            }
+        } else if (event->notify_rx.om != NULL &&
+                   (event->notify_rx.attr_handle == s_cmd_rsp.val ||
+                    event->notify_rx.attr_handle == s_set_rsp.val)) {
             uint8_t v[16];
             uint16_t len = 0;
             ble_hs_mbuf_to_flat(event->notify_rx.om, v, sizeof(v), &len);
             ESP_LOG_BUFFER_HEX_LEVEL(TAG, v, len, ESP_LOG_DEBUG);
-            if (event->notify_rx.attr_handle == s_set_rsp.val) {
-                on_set_response(v, len);
-            } else {
+            if (event->notify_rx.attr_handle == s_cmd_rsp.val) {
                 on_response(v, len);
             }
+            /* Settings responses are not used any more. */
         }
         return 0;
 
@@ -943,7 +1304,7 @@ void ble_gopro_on_sync(uint8_t own_addr_type)
         ble_npl_callout_init(&s_kick_co, nimble_port_get_dflt_eventq(), kick_event, NULL);
         atomic_store(&s_co_ready, true);
         load_saved();
-        load_mode();
+        load_selection();
         ESP_LOGI(TAG, "Looking for %s GoPro", s_have_saved ? "the remembered" : "a new");
     }
     s_connecting = false;
@@ -955,25 +1316,49 @@ ble_gopro_state_t ble_gopro_state(void)
     return (ble_gopro_state_t)atomic_load(&s_state);
 }
 
-int ble_gopro_mode(void)
+int ble_gopro_preset_count(void)
 {
-    return atomic_load(&s_mode_sel);
+    return atomic_load(&s_preset_count);
 }
 
-void ble_gopro_set_mode(int mode)
+bool ble_gopro_preset_info(int index, gopro_preset_info_t *out)
 {
-    if (mode < 0 || mode >= GOPRO_MODE_COUNT || mode == atomic_load(&s_mode_sel)) {
-        return;   /* the same mode again: no restart of a recording */
+    if (index < 0 || index >= atomic_load(&s_preset_count) || out == NULL) {
+        return false;
     }
-    atomic_store(&s_mode_sel, mode);
-    atomic_store(&s_mode_dirty, true);
+    *out = s_presets[index];
+    return true;
+}
+
+int32_t ble_gopro_preset_active(void)
+{
+    return atomic_load(&s_active_preset);
+}
+
+int32_t ble_gopro_preset_selected(void)
+{
+    return atomic_load(&s_preset_sel);
+}
+
+uint32_t ble_gopro_presets_gen(void)
+{
+    return atomic_load(&s_presets_gen);
+}
+
+void ble_gopro_select_preset(int32_t id)
+{
+    if (id < 0 || id == atomic_load(&s_preset_sel)) {
+        return;   /* the same preset again: no restart of a recording */
+    }
+    atomic_store(&s_preset_sel, (int)id);
+    atomic_store(&s_preset_dirty, true);
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
-        nvs_set_u8(h, NVS_KEY_MODE, (uint8_t)mode);
+        nvs_set_i32(h, NVS_KEY_PRESET, id);
         nvs_commit(h);
         nvs_close(h);
     }
-    ESP_LOGI(TAG, "Mode %d selected", mode);
+    ESP_LOGI(TAG, "Preset %d selected", (int)id);
     kick(0);   /* act now, not at the next tick */
 }
 
@@ -985,9 +1370,13 @@ bool ble_gopro_forget(void)
     nvs_handle_t h;
     if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) == ESP_OK) {
         nvs_erase_key(h, NVS_KEY_ADDR);
+        nvs_erase_key(h, NVS_KEY_PRESET);   /* preset ids are per camera */
+        nvs_erase_key(h, NVS_KEY_MODE);
         nvs_commit(h);
         nvs_close(h);
     }
+    atomic_store(&s_preset_sel, -1);
+    atomic_store(&s_preset_dirty, false);
     ble_store_util_delete_peer(&s_saved);
     s_have_saved = false;
     memset(&s_saved, 0, sizeof(s_saved));
