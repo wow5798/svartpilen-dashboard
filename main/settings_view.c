@@ -119,7 +119,7 @@ static void refresh(void)
     lv_label_set_text(s_note, st == GOPRO_RECORDING
                                   ? "RECORDING: DI0 STOPS / A NEW PRESET RESTARTS"
                               : ble_gopro_recording_held()
-                                  ? "STOPPED BY DI0: PRESS DI0 TO START RECORDING"
+                                  ? "STOPPED BY DI0: DI0 OR A PRESET STARTS RECORDING"
                               : st == GOPRO_CONNECTED
                                   ? "STOPPED: A NEW PRESET STARTS RECORDING"
                                   : "THE PRESET APPLIES BEFORE RECORDING STARTS");

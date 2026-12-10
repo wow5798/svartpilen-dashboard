@@ -95,6 +95,12 @@ static atomic_bool s_manual_hold;
 static atomic_bool s_toggle_req;    /* DI0 pressed: flip in service() */
 static bool s_stop_sent;            /* manual shutter-off in flight */
 static int s_stop_tries;
+/* The camera answers the shutter-off at once but reports encoding for a
+   few more seconds while it finishes the file. Until this time the
+   polled "encoding" is ignored, so the stop is not sent again. */
+#define STOP_SETTLE_MS 10000
+static bool s_stop_settling;
+static ble_npl_time_t s_stop_settle_until;
 
 /* Camera presets (the video group), fetched once per connection. */
 static atomic_int s_preset_sel = -1; /* chosen preset id, -1 = camera's own */
@@ -794,7 +800,25 @@ static void on_response(const uint8_t *v, uint16_t len)
             }
         }
         if (len >= 6 && v[3] == STATUS_ENCODING) {
+            /* Debug: every change of the camera's encoding status, with
+               the raw response (the DI0 hold stopped a recording again
+               24 s after a stop; is the camera really recording?). */
+            static int s_last_raw = -1;
+            if (v[5] != s_last_raw) {
+                ESP_LOGI(TAG, "Encoding %d -> %d (status %d, settling %d)",
+                         s_last_raw, v[5], v[2], s_stop_settling);
+                ESP_LOG_BUFFER_HEX(TAG, v, len);
+                s_last_raw = v[5];
+            }
             s_encoding = v[5] != 0;
+            if (s_stop_settling) {
+                if ((int32_t)(ble_npl_time_get() - s_stop_settle_until) < 0 &&
+                    s_encoding) {
+                    s_encoding = false;   /* still finishing the file */
+                } else {
+                    s_stop_settling = false;
+                }
+            }
             if (s_restart == RESTART_WAIT_IDLE) {
                 kick(s_encoding ? RESTART_POLL_MS : 0);
             }
@@ -824,6 +848,9 @@ static void on_response(const uint8_t *v, uint16_t len)
         if (s_stop_sent) {
             s_stop_sent = false;
             s_encoding = false;
+            s_stop_settling = true;
+            ble_npl_time_ms_to_ticks(STOP_SETTLE_MS, &s_stop_settle_until);
+            s_stop_settle_until += ble_npl_time_get();
             ESP_LOGI(TAG, "Recording stopped");
             break;
         }
@@ -836,6 +863,7 @@ static void on_response(const uint8_t *v, uint16_t len)
         ESP_LOGI(TAG, "Recording started%s", s_time_done ? "" : " (clock not synced: time not set)");
         s_recorded = true;
         s_encoding = true;
+        s_stop_settling = false;
         break;
     default:
         break;
@@ -910,7 +938,18 @@ static void service(void)
     if (atomic_exchange(&s_preset_dirty, false)) {
         s_preset_applied = false;
         s_preset_tries = 0;
-        if (s_ready && s_recorded && s_encoding) {
+        /* A preset tap ends the DI0 hold: the new preset records. */
+        bool released = atomic_exchange(&s_manual_hold, false);
+        if (released) {
+            ESP_LOGI(TAG, "Preset chosen: DI0 hold released");
+        }
+        if (released && s_stop_sent) {
+            /* The DI0 stop is still in flight: once it is answered, the
+               start steps load the new preset and start recording. */
+            s_recorded = false;
+            s_record_tries = 0;
+            s_time_done = true;
+        } else if (s_ready && s_recorded && s_encoding) {
             s_restart = RESTART_STOP;
             s_restart_tries = 0;
         } else if (s_ready && s_rec_checked && s_recorded && s_restart == RESTART_NONE) {
@@ -1175,6 +1214,7 @@ static void reset_link(void)
     atomic_store(&s_toggle_req, false);
     s_stop_sent = false;
     s_stop_tries = 0;
+    s_stop_settling = false;
     atomic_store(&s_state, GOPRO_NONE);
     s_record_tries = 0;
     s_record_hold = ble_npl_time_get();
@@ -1437,8 +1477,17 @@ bool ble_gopro_recording_held(void)
 
 void ble_gopro_select_preset(int32_t id)
 {
-    if (id < 0 || id == atomic_load(&s_preset_sel)) {
-        return;   /* the same preset again: no restart of a recording */
+    if (id < 0) {
+        return;
+    }
+    if (id == atomic_load(&s_preset_sel)) {
+        /* The same preset again: no restart of a recording, but while
+           stopped it starts recording (and ends a DI0 hold). */
+        if (atomic_load(&s_state) == GOPRO_CONNECTED) {
+            atomic_store(&s_preset_dirty, true);
+            kick(0);
+        }
+        return;
     }
     atomic_store(&s_preset_sel, (int)id);
     atomic_store(&s_preset_dirty, true);

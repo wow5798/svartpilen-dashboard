@@ -49,14 +49,16 @@ int32_t ble_gopro_preset_active(void);
 
 /* The preset chosen on the settings screen (persisted), -1 = use the
    camera's own current preset. Selecting takes effect at once: before
-   recording starts, or by restarting a recording in progress. */
+   recording starts, or by restarting a recording in progress. While
+   stopped, any preset tap (the same one too) starts recording. */
 int32_t ble_gopro_preset_selected(void);
 void ble_gopro_select_preset(int32_t id);
 
 /* DI0 on the settings screen: flips recording. While recording (or on
    its way there) it stops and holds recording off; while stopped it
-   starts again with the chosen preset. The hold is per connection: a
-   reconnect records as usual. Safe to call from any task. */
+   starts again with the chosen preset. Choosing a preset also ends the
+   hold and starts recording. The hold is per connection: a reconnect
+   records as usual. Safe to call from any task. */
 void ble_gopro_toggle_recording(void);
 
 /* True while recording is held off by the DI0 toggle. */
