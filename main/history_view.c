@@ -233,7 +233,7 @@ static void format_cells(const ride_day_t *day, char cells[COLS][TEXT_SIZE])
     snprintf(cells[COL_DIST], TEXT_SIZE, "%" PRIu32 ".%" PRIu32 " km",
              day->meters / 1000, (day->meters % 1000) / 100);
 
-    /* Average speed only while at >= 50 km/h; "--" under a minute of it. */
+    /* Average speed only while at >= 60 km/h; "--" under a minute of it. */
     if (day->fast_s >= 60) {
         snprintf(cells[COL_AVG], TEXT_SIZE, "%" PRIu32,
                  (uint32_t)((day->fast_m * 3.6) / day->fast_s + 0.5));

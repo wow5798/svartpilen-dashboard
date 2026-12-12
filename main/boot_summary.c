@@ -206,7 +206,7 @@ lv_obj_t *boot_summary_show(lv_obj_t *back_screen)
     make_text(panel, buf, 22, 44, 320, 100,
               &lv_font_dinish_bold_88, C_TEXT, LV_TEXT_ALIGN_LEFT);
 
-    /* MAX SPEED (bottom left), with the >= 50 km/h average beside it. */
+    /* MAX SPEED (bottom left), with the >= 60 km/h average beside it. */
     panel = make_panel(screen, 28, 272);
     make_text(panel, "MAX SPEED", 22, 14, 200, 26,
               &lv_font_dinish_semibold_20, C_SPEED, LV_TEXT_ALIGN_LEFT);
@@ -221,7 +221,7 @@ lv_obj_t *boot_summary_show(lv_obj_t *back_screen)
                          &lv_font_dinish_semibold_20, C_MUTED,
                          LV_TEXT_ALIGN_LEFT);
         lv_obj_align_to(unit, value, LV_ALIGN_OUT_RIGHT_MID, 10, 22);
-        /* Average speed only while at >= 50 km/h; "--" under a minute
+        /* Average speed only while at >= 60 km/h; "--" under a minute
            of it (same rule as the history screen). */
         if (day.fast_s >= 60) {
             snprintf(buf, sizeof(buf), "AVG %" PRIu32,

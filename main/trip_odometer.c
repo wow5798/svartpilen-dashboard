@@ -94,7 +94,7 @@ _Static_assert(sizeof(trip_state_t) == 176, "trip_state_t v6 layout");
 #define RIDING_KMH            1.0     /* riding time counts at or above this */
 #define LEAN_MIN_KMH          10.0    /* lean counts at or above this speed */
 #define LEAN_AVG_MIN_DEG      5.0f    /* average lean: only while leaned this much */
-#define FAST_KMH              50.0    /* average speed: only at or above this */
+#define FAST_KMH              60.0    /* average speed: only at or above this */
 #define MAX_SPEED_ALPHA       0.2     /* smoothing (100 ms steps) for the day's max */
 
 /* Lean and speed figures of a day (or of the unsynced bucket). */

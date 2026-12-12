@@ -79,7 +79,7 @@ Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUか
 |---|---|
 | DATE | 日付と曜日（`2026/12/07 (月)`、日曜は赤、土曜は青） |
 | DISTANCE | 距離（km） |
-| SPEED：AVG | 50 km/h以上で走っている間の平均速度（km/h） |
+| SPEED：AVG | 60 km/h以上で走っている間の平均速度（km/h） |
 | SPEED：MAX | 最高速度（km/h、約0.5秒で平滑化） |
 | LEAN：AVG L / R | 左右それぞれ、5°以上傾いている間の平均リーン角 |
 | LEAN：MAX L / R | 左右それぞれの最大リーン角（0.2秒以上続いた角度だけ） |

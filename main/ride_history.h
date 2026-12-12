@@ -35,9 +35,9 @@ typedef struct {
     uint32_t lean_r_s;
     float peak_left;  /* largest left lean of the day, deg (0 = none) */
     float peak_right; /* largest right lean of the day, deg */
-    /* Average speed = fast_m / fast_s, only while at >= 50 km/h. */
-    uint32_t fast_m;  /* distance at >= 50 km/h */
-    uint32_t fast_s;  /* time at >= 50 km/h */
+    /* Average speed = fast_m / fast_s, only while at >= 60 km/h. */
+    uint32_t fast_m;  /* distance at >= 60 km/h */
+    uint32_t fast_s;  /* time at >= 60 km/h */
     float max_kmh;    /* top speed of the day (0 = none) */
     ride_moment_t at_max_kmh;     /* gear / rpm / lean at the top speed */
     ride_moment_t at_peak_left;   /* gear / rpm / speed at the largest lean */

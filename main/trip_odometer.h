@@ -36,7 +36,7 @@ typedef struct {
     uint32_t lean_r_s;
     float peak_left;   /* today's largest left / right lean, deg */
     float peak_right;
-    uint32_t fast_m;   /* today's distance / time at >= 50 km/h */
+    uint32_t fast_m;   /* today's distance / time at >= 60 km/h */
     uint32_t fast_s;
     float max_kmh;     /* today's top speed */
     ride_moment_t at_max_kmh;     /* the bike at today's records */
