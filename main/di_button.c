@@ -5,6 +5,7 @@
 
 #include "ble_hid.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "waveshare_rgb_lcd_port.h"
@@ -27,6 +28,12 @@ static const char *TAG = "di_button";
  * SD card access holds the EXIO lock, so a read never lands inside an SPI
  * transfer (the CS line would rise for that moment); the sample is then
  * skipped.
+ *
+ * The backlight (EXIO2) is only held by its pull-up while the bank is an
+ * input, and the screen dimmed for a moment while riding: this task runs
+ * at a low priority, so the CAN / IMU / trip tasks could preempt it inside
+ * the window and stretch it. The window now runs at WINDOW_PRIORITY
+ * (above CAN rx), and its length is measured and logged.
  */
 #define CH422G_ADDR_SYSTEM     0x24
 #define CH422G_ADDR_OUTPUT     0x38
@@ -41,6 +48,11 @@ static const char *TAG = "di_button";
 #define I2C_TIMEOUT_MS         100
 #define TASK_STACK_SIZE        3072
 #define TASK_PRIORITY          2
+#define WINDOW_PRIORITY        10     /* above can_rx (8): no preemption */
+#define WINDOW_WARN_US         2000   /* log such a window at once */
+#define WINDOW_REPORT_SAMPLES  3000   /* max window logged every ~60 s */
+
+static int64_t s_window_max_us;
 
 static esp_err_t ch422g_write(uint8_t addr, uint8_t value)
 {
@@ -56,13 +68,24 @@ static exio_read_t read_exio(uint8_t *levels)
     if (!waveshare_exio_lock(SAMPLE_PERIOD_MS)) {
         return EXIO_READ_BUSY;
     }
+    vTaskPrioritySet(NULL, WINDOW_PRIORITY);
+    const int64_t start = esp_timer_get_time();
     esp_err_t err = ch422g_write(CH422G_ADDR_SYSTEM, CH422G_SYSTEM_INPUT);
     if (err == ESP_OK) {
         err = waveshare_ch422g_read_input(levels, I2C_TIMEOUT_MS);
     }
     const esp_err_t restore1 = ch422g_write(CH422G_ADDR_SYSTEM, CH422G_SYSTEM_OUTPUT);
     const esp_err_t restore2 = ch422g_write(CH422G_ADDR_OUTPUT, waveshare_exio_output());
+    const int64_t window_us = esp_timer_get_time() - start;
+    vTaskPrioritySet(NULL, TASK_PRIORITY);
     waveshare_exio_unlock();
+    if (window_us > s_window_max_us) {
+        s_window_max_us = window_us;
+    }
+    if (window_us >= WINDOW_WARN_US) {
+        ESP_LOGW(TAG, "EXIO input window %lld us (backlight on pull-up)",
+                 (long long)window_us);
+    }
     if (restore1 != ESP_OK || restore2 != ESP_OK) {
         ESP_LOGW(TAG, "CH422G output restore failed: %s / %s",
                  esp_err_to_name(restore1), esp_err_to_name(restore2));
@@ -81,8 +104,15 @@ static void di_button_task(void *argument)
     TickType_t pressed_at = 0;
     bool long_sent = false;
 
+    uint32_t samples = 0;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(SAMPLE_PERIOD_MS));
+        if (++samples >= WINDOW_REPORT_SAMPLES) {
+            samples = 0;
+            ESP_LOGI(TAG, "EXIO input window max %lld us",
+                     (long long)s_window_max_us);
+            s_window_max_us = 0;
+        }
 
         uint8_t levels = 0xFF;
         const exio_read_t read = read_exio(&levels);
