@@ -138,6 +138,13 @@ static int s_ready_tick;            /* s_tick when the camera became ready */
 static struct ble_npl_callout s_tick_co;
 static struct ble_npl_callout s_kick_co;
 static atomic_bool s_co_ready;      /* callouts initialised */
+/* DI0 on the settings screen while no camera is connected: scan at a
+   high duty for BOOST_SCAN_MS (a sleeping camera advertises slowly),
+   then back to the light background scan. A connection runs the usual
+   start steps: date/time, preset and recording. */
+#define BOOST_SCAN_MS 30000
+static atomic_bool s_boost_req;
+static atomic_bool s_boosting;
 static struct ble_npl_callout s_scan_co;
 
 static int gap_event(struct ble_gap_event *event, void *arg);
@@ -1244,6 +1251,27 @@ static void scan_later(int ms)
 static void scan_event(struct ble_npl_event *ev)
 {
     (void)ev;
+    if (atomic_exchange(&s_boost_req, false) && !s_connecting &&
+        s_conn == BLE_HS_CONN_HANDLE_NONE) {
+        /* Passive, 30 ms every 37.5 ms (80 %); a new scan also clears
+           the duplicate filter, so a camera seen before is reported. */
+        const struct ble_gap_disc_params params = {
+            .itvl = 60,
+            .window = 48,
+            .filter_duplicates = 1,
+            .passive = 1,
+        };
+        ble_gap_disc_cancel();
+        const int rc = ble_gap_disc(s_own_addr_type, BOOST_SCAN_MS, &params,
+                                    gap_event, NULL);
+        if (rc == 0) {
+            ESP_LOGI(TAG, "Connect requested (DI0): scanning for %d s",
+                     BOOST_SCAN_MS / 1000);
+            atomic_store(&s_boosting, true);
+            return;
+        }
+        ESP_LOGW(TAG, "Boost scan failed: rc=%d", rc);
+    }
     start_scan();
 }
 
@@ -1271,6 +1299,7 @@ static void on_found(const struct ble_gap_disc_desc *disc)
         return;
     }
     ble_gap_disc_cancel();
+    atomic_store(&s_boosting, false);
     ESP_LOGI(TAG, "GoPro found (%s); connecting", s_have_saved ? "remembered" : "new");
     const int rc = ble_gap_connect(s_own_addr_type, &disc->addr, 10000, NULL,
                                    gap_event, NULL);
@@ -1312,6 +1341,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_DISC_COMPLETE:
+        if (atomic_exchange(&s_boosting, false)) {
+            ESP_LOGI(TAG, "Connect request: no camera found");
+        }
         scan_later(1000);
         return 0;
 
@@ -1466,8 +1498,22 @@ uint32_t ble_gopro_presets_gen(void)
 
 void ble_gopro_toggle_recording(void)
 {
+    if (atomic_load(&s_state) == GOPRO_NONE) {
+        /* No camera: look for it hard; the connection then sets the
+           time and starts recording as usual. */
+        if (atomic_load(&s_co_ready) && !atomic_load(&s_boosting)) {
+            atomic_store(&s_boost_req, true);
+            ble_npl_callout_reset(&s_scan_co, 1);
+        }
+        return;
+    }
     atomic_store(&s_toggle_req, true);
     kick(0);   /* act now, not at the next tick */
+}
+
+bool ble_gopro_searching(void)
+{
+    return atomic_load(&s_boosting) || atomic_load(&s_boost_req);
 }
 
 bool ble_gopro_recording_held(void)

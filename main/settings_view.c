@@ -122,7 +122,11 @@ static void refresh(void)
                                   ? "STOPPED BY DI0: DI0 OR A PRESET STARTS RECORDING"
                               : st == GOPRO_CONNECTED
                                   ? "STOPPED: A NEW PRESET STARTS RECORDING"
-                                  : "THE PRESET APPLIES BEFORE RECORDING STARTS");
+                              : st == GOPRO_CONNECTING
+                                  ? "CONNECTING: RECORDING STARTS SHORTLY"
+                              : ble_gopro_searching()
+                                  ? "SEARCHING FOR THE GOPRO..."
+                                  : "NOT CONNECTED: PRESS DI0 TO CONNECT");
     if (ble_gopro_preset_count() == 0) {
         lv_label_set_text(s_preset_empty, st == GOPRO_NONE
                                   ? "CONNECT THE GOPRO TO LOAD ITS PRESETS"
@@ -302,7 +306,7 @@ lv_obj_t *settings_view_create(lv_obj_t *back_screen, void (*screenshot)(void))
     lv_obj_add_event_cb(screen, pressed_event, LV_EVENT_PRESSED, NULL);
     lv_obj_add_event_cb(screen, screen_loaded_event, LV_EVENT_SCREEN_LOADED, NULL);
 
-    make_text(screen, "SETTINGS", 28, 24, 300, 36, &lv_font_dinish_bold_28,
+    make_text(screen, "GOPRO SETTINGS", 28, 24, 400, 36, &lv_font_dinish_bold_28,
               C_TEXT, LV_TEXT_ALIGN_LEFT);
     /* GoPro badge, as on the dashboard (104 x 28, centred on the title's
        caps at y=36; 20 px caps start 1 px below the label top). */

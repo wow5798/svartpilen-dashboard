@@ -58,8 +58,13 @@ void ble_gopro_select_preset(int32_t id);
    its way there) it stops and holds recording off; while stopped it
    starts again with the chosen preset. Choosing a preset also ends the
    hold and starts recording. The hold is per connection: a reconnect
-   records as usual. Safe to call from any task. */
+   records as usual. With no camera connected it scans hard for 30 s
+   instead; the connection then sets the time and starts recording.
+   Safe to call from any task. */
 void ble_gopro_toggle_recording(void);
+
+/* True while the 30 s connect search from the DI0 press runs. */
+bool ble_gopro_searching(void);
 
 /* True while recording is held off by the DI0 toggle. */
 bool ble_gopro_recording_held(void);
