@@ -29,9 +29,12 @@ the estimated consumption.
   reset; adjust `ADDED` with -/+ to the amount the pump actually
   delivered, then `SET FULL`. A plain tap never opens it.
 - Learning: on SET FULL with at least 2.0 L estimated consumption,
-  coeff moves halfway toward the value that would have predicted the
-  entered pump amount exactly (clamped to 0.8-3.2). Entering the pump
-  amount on every fill-up makes the gauge converge within a few tanks.
+  coeff moves toward the value that would have predicted the entered
+  pump amount exactly (clamped to 0.8-3.2): all the way on the first
+  learning (the default 1.64 is untested), halfway on later ones to
+  smooth out fill-ups that were not quite full. The count of learned
+  fill-ups is stored with the state. Entering the pump amount on every
+  fill-up keeps the gauge tracking.
   SET FULL with ADDED left at the estimate changes nothing.
 - State (remaining, consumed since reset, coeff) is stored in NVS
   namespace `fuel` with the trip odometer's save policy: at most every

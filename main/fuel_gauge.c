@@ -31,6 +31,10 @@ static const char *TAG = "fuel";
 #define FUEL_COEFF_MIN        0.8f
 #define FUEL_COEFF_MAX        3.2f
 #define FUEL_LEARN_RATE       0.5f    /* move halfway to the fitted value */
+/* The first learning (coefficient still the untested default) takes the
+   fitted value in full; later ones move halfway, to smooth out pump
+   amounts from fill-ups that were not quite full. */
+#define FUEL_LEARN_RATE_FIRST 1.0f
 #define FUEL_LEARN_MIN_ML     2000    /* learn only above this consumption */
 
 #define THROTTLE_CLOSED_RAW   10      /* 0x120 D2 at a closed throttle */
@@ -55,7 +59,7 @@ static const char *TAG = "fuel";
 
 typedef struct {
     uint16_t version;
-    uint16_t reserved;
+    uint16_t learned;       /* fill-ups learned from (was reserved: 0) */
     uint32_t remaining_ml;
     uint32_t consumed_ml;   /* estimated consumption since the last reset */
     uint32_t coeff_milli;   /* model coefficient * 1000 */
@@ -67,6 +71,7 @@ typedef struct {
 static double s_remaining_ml;
 static double s_consumed_ml;
 static float s_coeff = FUEL_COEFF_DEFAULT;
+static uint16_t s_learned;     /* fill-ups the coefficient learned from */
 static bool s_started;
 
 /* Published copy for the UI. Only plain copies happen under s_mux. */
@@ -116,12 +121,13 @@ static void load_state(void)
     s_remaining_ml = state.remaining_ml;
     s_consumed_ml = state.consumed_ml;
     s_coeff = state.coeff_milli / 1000.0f;
+    s_learned = state.learned;
     if (s_coeff < FUEL_COEFF_MIN || s_coeff > FUEL_COEFF_MAX) {
         s_coeff = FUEL_COEFF_DEFAULT;
     }
     ESP_LOGI(TAG, "Restored: remaining=%" PRIu32 " ml consumed=%" PRIu32
-             " ml coeff=%.3f", state.remaining_ml, state.consumed_ml,
-             (double)s_coeff);
+             " ml coeff=%.3f learned=%u", state.remaining_ml,
+             state.consumed_ml, (double)s_coeff, (unsigned int)s_learned);
 }
 
 /* One blob per save: NVS keeps either the old or the new value if power is
@@ -133,6 +139,7 @@ static bool save_state(void)
         .remaining_ml = (uint32_t)(s_remaining_ml + 0.5),
         .consumed_ml = (uint32_t)(s_consumed_ml + 0.5),
         .coeff_milli = (uint32_t)(s_coeff * 1000.0f + 0.5f),
+        .learned = s_learned,
     };
 
     nvs_handle_t handle;
@@ -208,17 +215,23 @@ static bool apply_pending_reset(void)
     if (added_l > 0.0f && s_consumed_ml >= FUEL_LEARN_MIN_ML) {
         const float estimated_l = (float)(s_consumed_ml / 1000.0);
         const float fitted = s_coeff * (added_l / estimated_l);
-        float learned = s_coeff + (fitted - s_coeff) * FUEL_LEARN_RATE;
+        const float rate = s_learned == 0 ? FUEL_LEARN_RATE_FIRST
+                                          : FUEL_LEARN_RATE;
+        float learned = s_coeff + (fitted - s_coeff) * rate;
         if (learned < FUEL_COEFF_MIN) {
             learned = FUEL_COEFF_MIN;
         }
         if (learned > FUEL_COEFF_MAX) {
             learned = FUEL_COEFF_MAX;
         }
-        ESP_LOGI(TAG, "Learn: estimated %.2f L, pump %.2f L, coeff "
-                 "%.3f -> %.3f", (double)estimated_l, (double)added_l,
+        ESP_LOGI(TAG, "Learn #%u: estimated %.2f L, pump %.2f L, coeff "
+                 "%.3f -> %.3f", (unsigned int)(s_learned + 1),
+                 (double)estimated_l, (double)added_l,
                  (double)s_coeff, (double)learned);
         s_coeff = learned;
+        if (s_learned < UINT16_MAX) {
+            s_learned++;
+        }
     } else {
         ESP_LOGI(TAG, "Reset without learning (added=%.2f L, "
                  "estimated=%.2f L)", (double)added_l,
