@@ -63,6 +63,12 @@ void ble_gopro_select_preset(int32_t id);
    Safe to call from any task. */
 void ble_gopro_toggle_recording(void);
 
+/* DI0 on the settings screen: selects the next preset in the camera's
+   list (wrapping), which stops a recording, loads it and records again,
+   or starts recording when stopped. With no camera connected it starts
+   the 30 s connect search like ble_gopro_toggle_recording(). */
+void ble_gopro_next_preset(void);
+
 /* True while the 30 s connect search from the DI0 press runs. */
 bool ble_gopro_searching(void);
 

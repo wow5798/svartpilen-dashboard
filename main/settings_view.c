@@ -37,7 +37,6 @@ static lv_obj_t *s_forget;           /* green border while connected */
 #define PRESET_SLOTS 9
 static lv_obj_t *s_preset_btn[PRESET_SLOTS];
 static lv_obj_t *s_preset_title[PRESET_SLOTS];
-static lv_obj_t *s_preset_spec[PRESET_SLOTS];
 static lv_obj_t *s_preset_empty;     /* placeholder while no list */
 static uint32_t s_shown_gen;         /* list generation on the buttons */
 static int32_t s_shown_sel;          /* selection on the buttons */
@@ -83,7 +82,6 @@ static void refresh_presets(void)
         }
         lv_obj_remove_flag(s_preset_btn[i], LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(s_preset_title[i], info.title);
-        lv_label_set_text(s_preset_spec[i], info.spec);
         const bool on = info.id == effective;
         lv_obj_set_style_border_color(s_preset_btn[i],
                                       lv_color_hex(on ? C_ORANGE : C_LINE),
@@ -117,11 +115,11 @@ static void refresh(void)
     lv_obj_set_style_bg_color(s_status, lv_color_hex(bg), LV_PART_MAIN);
     lv_obj_set_style_text_color(s_status, lv_color_hex(color), LV_PART_MAIN);
     lv_label_set_text(s_note, st == GOPRO_RECORDING
-                                  ? "RECORDING: DI0 STOPS / A NEW PRESET RESTARTS"
+                                  ? "RECORDING: DI0 = NEXT PRESET (RECORDING RESTARTS)"
                               : ble_gopro_recording_held()
                                   ? "STOPPED BY DI0: DI0 OR A PRESET STARTS RECORDING"
                               : st == GOPRO_CONNECTED
-                                  ? "STOPPED: A NEW PRESET STARTS RECORDING"
+                                  ? "STOPPED: DI0 OR A PRESET STARTS RECORDING"
                               : st == GOPRO_CONNECTING
                                   ? "CONNECTING: RECORDING STARTS SHORTLY"
                               : ble_gopro_searching()
@@ -337,12 +335,11 @@ lv_obj_t *settings_view_create(lv_obj_t *back_screen, void (*screenshot)(void))
         const int y = 248 + (i / 3) * 66;
         s_preset_btn[i] = make_button(screen, x, y, 240, 58, preset_click_event,
                                       (void *)(intptr_t)i);
-        s_preset_title[i] = make_text(s_preset_btn[i], "", 14, 7, 212, 24,
-                                      &lv_font_dinish_semibold_20, C_TEXT,
-                                      LV_TEXT_ALIGN_LEFT);
-        s_preset_spec[i] = make_text(s_preset_btn[i], "", 14, 34, 212, 18,
-                                     &lv_font_dinish_semibold_14, C_MUTED,
-                                     LV_TEXT_ALIGN_LEFT);
+        /* The name only, large and centred (bold 28, line height 27). */
+        s_preset_title[i] = make_text(s_preset_btn[i], "", 10, 15, 220, 30,
+                                      &lv_font_dinish_bold_28, C_TEXT,
+                                      LV_TEXT_ALIGN_CENTER);
+        lv_label_set_long_mode(s_preset_title[i], LV_LABEL_LONG_DOT);
         lv_obj_add_flag(s_preset_btn[i], LV_OBJ_FLAG_HIDDEN);
     }
     s_preset_empty = make_text(screen, "CONNECT THE GOPRO TO LOAD ITS PRESETS",

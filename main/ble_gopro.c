@@ -1547,6 +1547,36 @@ void ble_gopro_select_preset(int32_t id)
     kick(0);   /* act now, not at the next tick */
 }
 
+void ble_gopro_next_preset(void)
+{
+    const ble_gopro_state_t st = (ble_gopro_state_t)atomic_load(&s_state);
+    if (st == GOPRO_NONE) {
+        ble_gopro_toggle_recording();   /* no camera: search for it */
+        return;
+    }
+    const int count = ble_gopro_preset_count();
+    if (st == GOPRO_CONNECTING || count == 0) {
+        ESP_LOGI(TAG, "DI0 next preset ignored: camera not ready");
+        return;
+    }
+    const int32_t cur = atomic_load(&s_preset_sel) >= 0
+                            ? atomic_load(&s_preset_sel)
+                            : atomic_load(&s_active_preset);
+    int index = -1;
+    gopro_preset_info_t info;
+    for (int i = 0; i < count; i++) {
+        if (ble_gopro_preset_info(i, &info) && info.id == cur) {
+            index = i;
+            break;
+        }
+    }
+    if (!ble_gopro_preset_info((index + 1) % count, &info)) {
+        return;
+    }
+    ESP_LOGI(TAG, "DI0: next preset %d (%s)", (int)info.id, info.title);
+    ble_gopro_select_preset(info.id);
+}
+
 bool ble_gopro_forget(void)
 {
     if (!s_have_saved) {
