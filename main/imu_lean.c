@@ -14,6 +14,18 @@
 
 static const char *TAG = "imu";
 
+/* Supported sensors, auto-detected at start (LSM6DSOX preferred when
+   both answer, so the new board can be A/B tested against the old one
+   still wired up). Calibration axes live in the sensor frame, so each
+   sensor keeps its own NVS calibration (see cal_key()). */
+typedef enum {
+    IMU_NONE = 0,
+    IMU_MPU6050,
+    IMU_LSM6DSOX,
+} imu_kind_t;
+static imu_kind_t s_kind;
+static i2c_master_bus_handle_t s_bus;
+
 /* MPU-6050 registers */
 #define REG_SMPLRT_DIV   0x19
 #define REG_CONFIG       0x1A
@@ -25,6 +37,17 @@ static const char *TAG = "imu";
 
 #define ACCEL_LSB_PER_G   8192.0f  /* +/-4 g */
 #define GYRO_LSB_PER_DPS  65.5f    /* +/-500 deg/s */
+
+/* LSM6DSOX registers (ST DS12814 / AN5272) */
+#define LSM_WHO_AM_I     0x0F      /* reads 0x6C */
+#define LSM_CTRL1_XL     0x10
+#define LSM_CTRL2_G      0x11
+#define LSM_CTRL3_C      0x12
+#define LSM_CTRL8_XL     0x17
+#define LSM_OUTX_L_G     0x22      /* gyro 6 bytes, then accel at 0x28 */
+
+#define LSM_ACCEL_MG_PER_LSB  0.122f  /* +/-4 g */
+#define LSM_GYRO_MDPS_PER_LSB 17.50f  /* +/-500 deg/s */
 
 #define IMU_PERIOD_MS     10       /* 100 Hz */
 #define IMU_I2C_TIMEOUT   20
@@ -447,6 +470,21 @@ static esp_err_t read_regs(uint8_t reg, uint8_t *out, size_t len)
 /* Accel in g and gyro in deg/s, sensor axes. */
 static esp_err_t read_sample(float acc[3], float gyro[3])
 {
+    if (s_kind == IMU_LSM6DSOX) {
+        /* Little-endian, gyro first: OUTX_L_G..OUTZ_H_G, then accel. */
+        uint8_t raw[12];
+        const esp_err_t err = read_regs(LSM_OUTX_L_G, raw, sizeof(raw));
+        if (err != ESP_OK) {
+            return err;
+        }
+        for (int i = 0; i < 3; i++) {
+            const int16_t g = (int16_t)(raw[2 * i] | (raw[2 * i + 1] << 8));
+            const int16_t a = (int16_t)(raw[6 + 2 * i] | (raw[6 + 2 * i + 1] << 8));
+            acc[i] = (float)a * LSM_ACCEL_MG_PER_LSB / 1000.0f;
+            gyro[i] = (float)g * LSM_GYRO_MDPS_PER_LSB / 1000.0f;
+        }
+        return ESP_OK;
+    }
     uint8_t raw[14];
     const esp_err_t err = read_regs(REG_ACCEL_XOUT_H, raw, sizeof(raw));
     if (err != ESP_OK) {
@@ -457,6 +495,38 @@ static esp_err_t read_sample(float acc[3], float gyro[3])
         const int16_t g = (int16_t)((raw[8 + 2 * i] << 8) | raw[8 + 2 * i + 1]);
         acc[i] = (float)a / ACCEL_LSB_PER_G;
         gyro[i] = (float)g / GYRO_LSB_PER_DPS;
+    }
+    return ESP_OK;
+}
+
+/* (Re)applies the sensor configuration. Also the freeze recovery step:
+   a sensor that stopped answering (or was power-cycled by a loose
+   STEMMA QT contact) comes back with power-on defaults. */
+static esp_err_t sensor_setup(void)
+{
+    if (s_kind == IMU_LSM6DSOX) {
+        /* CTRL3_C: BDU + IF_INC (auto-increment for the burst read).
+           CTRL1_XL: 104 Hz, +/-4 g (FS_XL=10), LPF2 on (ODR/4 = 26 Hz,
+           close to the MPU-6050's 21 Hz DLPF).
+           CTRL2_G: 104 Hz, +/-500 dps (FS_G=01); gyro LPF2 is fixed
+           by the ODR (33 Hz at 104 Hz). CTRL8_XL left at default:
+           HPCF_XL=000 keeps the LPF2 path (no high-pass/slope). */
+        esp_err_t err;
+        if ((err = write_reg(LSM_CTRL3_C, 0x44)) != ESP_OK ||
+            (err = write_reg(LSM_CTRL1_XL, 0x4A)) != ESP_OK ||
+            (err = write_reg(LSM_CTRL2_G, 0x44)) != ESP_OK) {
+            return err;
+        }
+        return ESP_OK;
+    }
+    /* Wake, PLL on gyro X; 100 Hz; DLPF 21 Hz; +/-500 dps; +/-4 g. */
+    esp_err_t err;
+    if ((err = write_reg(REG_PWR_MGMT_1, 0x01)) != ESP_OK ||
+        (err = write_reg(REG_SMPLRT_DIV, 9)) != ESP_OK ||
+        (err = write_reg(REG_CONFIG, 0x04)) != ESP_OK ||
+        (err = write_reg(REG_GYRO_CONFIG, 0x08)) != ESP_OK ||
+        (err = write_reg(REG_ACCEL_CONFIG, 0x08)) != ESP_OK) {
+        return err;
     }
     return ESP_OK;
 }
@@ -485,6 +555,13 @@ static bool normalize3(float v[3])
     return true;
 }
 
+static const char *cal_key(void)
+{
+    /* The MPU-6050 keeps its existing key, so swapping back and forth
+       does not lose either calibration. */
+    return s_kind == IMU_LSM6DSOX ? "cal_lsm" : NVS_KEY;
+}
+
 static void load_cal(void)
 {
     nvs_handle_t nvs;
@@ -493,7 +570,7 @@ static void load_cal(void)
     }
     imu_cal_t cal;
     size_t size = sizeof(cal);
-    if (nvs_get_blob(nvs, NVS_KEY, &cal, &size) == ESP_OK &&
+    if (nvs_get_blob(nvs, cal_key(), &cal, &size) == ESP_OK &&
         size == sizeof(cal) && cal.version == CAL_VERSION) {
         s_cal = cal;
         s_calibrated = true;
@@ -512,7 +589,7 @@ static void save_cal(void)
         return;
     }
     s_cal.version = CAL_VERSION;
-    if (nvs_set_blob(nvs, NVS_KEY, &s_cal, sizeof(s_cal)) != ESP_OK ||
+    if (nvs_set_blob(nvs, cal_key(), &s_cal, sizeof(s_cal)) != ESP_OK ||
         nvs_commit(nvs) != ESP_OK) {
         ESP_LOGW(TAG, "Calibration not saved (NVS write failed)");
     }
@@ -607,6 +684,16 @@ static void imu_task(void *argument)
     float lean = 0.0f;   /* deg, positive right */
     bool lean_init = false;
     float still_s = 0.0f;
+    float straight_s = 0.0f;
+    /* Smoothed signals for the bias-learning detectors below. Raw
+       100 Hz samples under engine/road vibration spike past any
+       fixed threshold many times a second, so a detector built on
+       raw values (and reset by a single bad sample) may never
+       accumulate its few seconds in real riding. */
+    float gyro_s[3] = {0.0f, 0.0f, 0.0f};
+    float yaw_s = 0.0f, roll_s = 0.0f, lean_acc_s = 0.0f;
+    float acc_norm_s = 1.0f, gyro_mag_s = 0.0f;
+    bool smooth_init = false;
     uint32_t errors = 0;
     TickType_t wake = xTaskGetTickCount();
     TickType_t last_log = wake;
@@ -620,6 +707,7 @@ static void imu_task(void *argument)
             s_cal_request = 0;
             run_calibration(request);
             lean_init = false;
+            smooth_init = false;
             wake = xTaskGetTickCount();
             continue;
         }
@@ -628,11 +716,33 @@ static void imu_task(void *argument)
         float acc[3];
         float gyro[3];
         if (read_sample(acc, gyro) != ESP_OK) {
-            if (++errors % 100 == 1) {
+            errors++;
+            if (errors % 100 == 1) {
                 ESP_LOGW(TAG, "read failed (%lu)", (unsigned long)errors);
+            }
+            /* Freeze recovery, escalating: re-apply the sensor config
+               after 1 s of failures, then also reset the I2C master
+               every 5 s (a slave holding SDA after a glitch). The bus
+               is shared with touch/RTC, so the reset is deliberately
+               rare; it only runs while the IMU is already dead. */
+            if (errors == 100 || errors % 500 == 0) {
+                if (errors >= 500 && s_bus != NULL) {
+                    ESP_LOGW(TAG, "resetting I2C bus after %lu errors",
+                             (unsigned long)errors);
+                    i2c_master_bus_reset(s_bus);
+                }
+                const esp_err_t err = sensor_setup();
+                ESP_LOGW(TAG, "sensor re-setup: %s", esp_err_to_name(err));
             }
             set_view(false, 0.0f, "IMU READ ERROR");
             continue;
+        }
+        if (errors > 0) {
+            ESP_LOGI(TAG, "read recovered after %lu errors",
+                     (unsigned long)errors);
+            errors = 0;
+            lean_init = false;   /* re-seed from gravity, no jump */
+            smooth_init = false;
         }
         if (!s_calibrated) {
             continue;
@@ -679,14 +789,79 @@ static void imu_task(void *argument)
         }
         lean += (reference - lean) * (dt / tau);
 
-        /* Gyro bias: track it slowly while stopped and still. */
+        /* Smooth the detector inputs (~0.5 s EMA). */
+        const float lr_bias = lean / DEG;
+        const float yaw_now = g_l * sinf(lr_bias) + g_u * cosf(lr_bias);
         const float acc_norm = sqrtf(a_f * a_f + a_l * a_l + a_u * a_u);
-        const bool still = !moving && fabsf(acc_norm - 1.0f) < 0.05f &&
-                           sqrtf(dot3(g, g)) < CAL_MAX_GYRO_DPS;
-        still_s = still ? still_s + dt : 0.0f;
-        if (still_s > 2.0f) {
+        const float gyro_mag = sqrtf(dot3(g, g));
+        if (!smooth_init) {
             for (int i = 0; i < 3; i++) {
-                s_cal.gyro_bias[i] += (gyro[i] - s_cal.gyro_bias[i]) * 0.01f;
+                gyro_s[i] = gyro[i];
+            }
+            yaw_s = yaw_now;
+            roll_s = roll_rate;
+            lean_acc_s = lean_acc;
+            acc_norm_s = acc_norm;
+            gyro_mag_s = gyro_mag;
+            smooth_init = true;
+        } else {
+            const float alpha = dt / (dt + 0.5f);
+            for (int i = 0; i < 3; i++) {
+                gyro_s[i] += (gyro[i] - gyro_s[i]) * alpha;
+            }
+            yaw_s += (yaw_now - yaw_s) * alpha;
+            roll_s += (roll_rate - roll_s) * alpha;
+            lean_acc_s += (lean_acc - lean_acc_s) * alpha;
+            acc_norm_s += (acc_norm - acc_norm_s) * alpha;
+            gyro_mag_s += (gyro_mag - gyro_mag_s) * alpha;
+        }
+
+        /* Gyro bias: track it while stopped and still. This is the
+           unambiguous path (true rates are zero), so it carries the
+           large corrections; the thresholds are loose enough for
+           engine-idle vibration, which otherwise blocks learning
+           entirely and leaves a stale bias for the whole ride. The
+           counter leaks instead of resetting, so a vibration spike
+           or a bump costs a little time, not the whole window. */
+        const bool still = !moving &&
+                           (!have_speed || speed_kmh < 1.0) &&
+                           fabsf(acc_norm_s - 1.0f) < 0.15f &&
+                           gyro_mag_s < CAL_MAX_GYRO_DPS * 2.0f;
+        still_s = still ? still_s + dt : fmaxf(0.0f, still_s - 2.0f * dt);
+        if (still_s > 1.0f) {
+            for (int i = 0; i < 3; i++) {
+                s_cal.gyro_bias[i] +=
+                    (gyro_s[i] - s_cal.gyro_bias[i]) * (dt / 2.0f);
+            }
+        }
+
+        /* Gyro bias while riding: a yaw bias reads as a false turn and
+           the turn-balance reference turns it into a false lean that
+           grows with speed (2 dps at 72 km/h is already ~4 deg). When
+           the bike is clearly going straight and upright for a few
+           seconds, the true yaw/roll rates are zero, so learn the
+           bias from the residual rates. Upright is judged from the
+           accelerometer, not the filtered lean, which is exactly the
+           value the bias corrupts.
+           The 3 dps gate is deliberate: a steady gentle curve is
+           indistinguishable from straight-plus-bias with IMU+speed
+           alone (the accelerometer aligns with the bike in a
+           coordinated turn), so riding learning only trims a
+           residual under 3 dps. A larger bias is left to the
+           stopped learning above, which cannot mistake a curve
+           for straight. */
+        const bool straight = moving && speed_kmh >= 20.0 &&
+                              fabsf(yaw_s) < 3.0f &&
+                              fabsf(roll_s) < 3.0f &&
+                              fabsf(lean_acc_s) < 6.0f &&
+                              fabsf(acc_norm_s - 1.0f) < 0.1f;
+        straight_s = straight ? straight_s + dt
+                              : fmaxf(0.0f, straight_s - 2.0f * dt);
+        if (straight_s > 3.0f) {
+            const float gain = dt / 10.0f;   /* ~10 s of straight riding */
+            for (int i = 0; i < 3; i++) {
+                s_cal.gyro_bias[i] +=
+                    (yaw_s * s_cal.up[i] + roll_s * s_cal.fwd[i]) * gain;
             }
         }
 
@@ -702,9 +877,10 @@ static void imu_task(void *argument)
         const TickType_t now = xTaskGetTickCount();
         if ((now - last_log) >= pdMS_TO_TICKS(1000)) {
             last_log = now;
-            ESP_LOGI(TAG, "lean=%+.1f acc=%+.1f ref=%+.1f roll=%+.1f yaw=%+.1f v=%.0f",
+            ESP_LOGI(TAG, "lean=%+.1f acc=%+.1f ref=%+.1f roll=%+.1f yaw=%+.1f v=%.0f bias_u=%+.2f str=%.1f",
                      lean, lean_acc, reference, roll_rate, g_u,
-                     have_speed ? speed_kmh : -1.0);
+                     have_speed ? speed_kmh : -1.0,
+                     dot3(s_cal.gyro_bias, s_cal.up), straight_s);
         }
     }
 }
@@ -715,42 +891,66 @@ esp_err_t imu_lean_start(void)
     if (bus == NULL) {
         return ESP_ERR_INVALID_STATE;
     }
+    s_bus = bus;
+
+    /* LSM6DSOX first (0x6A/0x6B, WHO_AM_I 0x6C), then MPU-6050
+       (0x68/0x69). The address alone is not trusted: the LSM6DSOX
+       must identify itself, so some other device at 0x6A (e.g. the
+       LIS3MDL magnetometer on the 9-DoF board is at 0x1C/0x1E, not
+       here) cannot be mistaken for it. */
+    static const struct {
+        imu_kind_t kind;
+        uint16_t address;
+        const char *name;
+    } candidates[] = {
+        {IMU_LSM6DSOX, 0x6A, "LSM6DSOX"},
+        {IMU_LSM6DSOX, 0x6B, "LSM6DSOX"},
+        {IMU_MPU6050, 0x68, "MPU-6050"},
+        {IMU_MPU6050, 0x69, "MPU-6050"},
+    };
+    const char *name = NULL;
     uint16_t address = 0;
-    if (i2c_master_probe(bus, 0x68, 50) == ESP_OK) {
-        address = 0x68;
-    } else if (i2c_master_probe(bus, 0x69, 50) == ESP_OK) {
-        address = 0x69;
-    } else {
-        ESP_LOGW(TAG, "No MPU-6050 at 0x68/0x69");
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        if (i2c_master_probe(bus, candidates[i].address, 50) != ESP_OK) {
+            continue;
+        }
+        const i2c_device_config_t cfg = {
+            .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+            .device_address = candidates[i].address,
+            .scl_speed_hz = 400000,
+        };
+        if (i2c_master_bus_add_device(bus, &cfg, &s_dev) != ESP_OK) {
+            continue;
+        }
+        uint8_t who = 0;
+        const uint8_t who_reg = candidates[i].kind == IMU_LSM6DSOX
+                                    ? LSM_WHO_AM_I : REG_WHO_AM_I;
+        const esp_err_t err = read_regs(who_reg, &who, 1);
+        ESP_LOGI(TAG, "%s candidate at 0x%02X, WHO_AM_I=0x%02X (%s)",
+                 candidates[i].name, candidates[i].address, who,
+                 esp_err_to_name(err));
+        const bool identified =
+            err == ESP_OK &&
+            (candidates[i].kind != IMU_LSM6DSOX || who == 0x6C);
+        if (identified) {
+            s_kind = candidates[i].kind;
+            address = candidates[i].address;
+            name = candidates[i].name;
+            break;
+        }
+        i2c_master_bus_rm_device(s_dev);
+        s_dev = NULL;
+    }
+    if (s_kind == IMU_NONE) {
+        ESP_LOGW(TAG, "No LSM6DSOX at 0x6A/0x6B, no MPU-6050 at 0x68/0x69");
         set_view(false, 0.0f, "IMU NOT FOUND");
         return ESP_ERR_NOT_FOUND;
     }
+    ESP_LOGI(TAG, "Using %s at 0x%02X", name, address);
 
-    const i2c_device_config_t cfg = {
-        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
-        .device_address = address,
-        .scl_speed_hz = 400000,
-    };
-    esp_err_t err = i2c_master_bus_add_device(bus, &cfg, &s_dev);
+    const esp_err_t err = sensor_setup();
     if (err != ESP_OK) {
-        return err;
-    }
-
-    uint8_t who = 0;
-    err = read_regs(REG_WHO_AM_I, &who, 1);
-    ESP_LOGI(TAG, "MPU-6050 at 0x%02X, WHO_AM_I=0x%02X (%s)", address, who,
-             esp_err_to_name(err));
-    if (err != ESP_OK) {
-        return err;
-    }
-
-    /* Wake, PLL on gyro X; 100 Hz; DLPF 21 Hz; +/-500 dps; +/-4 g. */
-    if ((err = write_reg(REG_PWR_MGMT_1, 0x01)) != ESP_OK ||
-        (err = write_reg(REG_SMPLRT_DIV, 9)) != ESP_OK ||
-        (err = write_reg(REG_CONFIG, 0x04)) != ESP_OK ||
-        (err = write_reg(REG_GYRO_CONFIG, 0x08)) != ESP_OK ||
-        (err = write_reg(REG_ACCEL_CONFIG, 0x08)) != ESP_OK) {
-        ESP_LOGE(TAG, "MPU-6050 setup failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "%s setup failed: %s", name, esp_err_to_name(err));
         return err;
     }
 

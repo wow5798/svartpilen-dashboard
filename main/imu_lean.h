@@ -7,8 +7,9 @@
 #include "ride_history.h"
 
 /*
- * Lean angle from an MPU-6050 on the board I2C bus (external connector,
- * address 0x68 or 0x69).
+ * Lean angle from an IMU on the board I2C bus (external connector):
+ * an LSM6DSOX (0x6A/0x6B, preferred) or an MPU-6050 (0x68/0x69),
+ * auto-detected at start. Each sensor has its own stored calibration.
  *
  * The sensor can be mounted in any orientation: a two-step calibration on
  * the lean screen teaches it the bike's axes (stored in NVS).
@@ -45,7 +46,7 @@ typedef struct {
 } imu_lean_view_t;
 
 /* Probes the sensor and starts the 100 Hz task. Call after the board I2C
-   bus is up. Returns ESP_ERR_NOT_FOUND when no MPU-6050 answers. */
+   bus is up. Returns ESP_ERR_NOT_FOUND when neither sensor answers. */
 esp_err_t imu_lean_start(void);
 
 void imu_lean_get(imu_lean_view_t *view);
