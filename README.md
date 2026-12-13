@@ -13,7 +13,7 @@ Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUか
 | SDK | ESP-IDF 5.5.6 |
 | CAN | TWAI、500 kbit/s、**受信専用（LISTEN ONLY）** |
 | iPhone連携 | BLE（NimBLE）：時刻（CTS）、再生中の曲（AMS）、通知（ANCS）、曲送り（HID） |
-| IMU | MPU-6050（I2C 0x68、STEMMA QT） |
+| IMU | LSM6DSOX（I2C 0x6A/0x6B）または MPU-6050（I2C 0x68）、STEMMA QT。起動時に自動検出し、両方つながっていればLSM6DSOXを優先 |
 
 ## 安全上の約束
 
@@ -67,7 +67,7 @@ Waveshare ESP32-S3-Touch-LCD-4.3B（800×480）に、車両CAN・iPhone・IMUか
   - `MAX RESET`：最大角の印と最大コーナーをリセット（DI0ボタンの短押しでも同じ）
   - `UPRIGHT`：校正 1。車体をまっすぐ立てて静止させて押す
   - `LEAN R`：校正 2。車体を右に傾けて押す
-- 校正結果はNVS（`imu` / `cal`）に保存されるので、取り付け向きは問わない。
+- 校正結果はNVSに保存されるので、取り付け向きは問わない。校正はセンサーごとに別々に保存される（MPU-6050は `imu` / `cal`、LSM6DSOXは `imu` / `cal_lsm`）ので、センサーを替えたらそのセンサーで校正し直す。
 
 ### RIDE HISTORY（メインから左スワイプ）
 
@@ -110,6 +110,7 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 |---|---|
 | [Waveshare ESP32-S3-Touch-LCD-4.3B](https://docs.waveshare.com/ESP32-S3-Touch-LCD-4.3B) | 本体（ESP32-S3、4.3インチ 800×480 タッチLCD、CANトランシーバー） |
 | [Adafruit MPU-6050 6 DoF Accel and Gyro Sensor（STEMMA QT / Qwiic）](https://www.adafruit.com/product/3886) | リーン角用のIMU |
+| Adafruit LSM6DSOX 9 DoF（製品4517、LSM6DSOX+LIS3MDL、STEMMA QT） | リーン角用のIMU（MPU-6050の置き換え候補。地磁気は使わない） |
 | [シリコーンゴム マルチコア シールドケーブル](https://ja.aliexpress.com/item/1005008002305022.html) | 車両との配線 |
 | [住友電装 090型 HM 防水 6極 カプラー](https://www.amazon.co.jp/dp/B071199NND) | 車両側との接続 |
 | microSD 64 GB（FAT32） | 走行履歴のCSV書き出し |
@@ -119,11 +120,13 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 | 接続 | ピン | 備考 |
 |---|---|---|
 | CAN TX / RX | GPIO15 / GPIO16 | 基板上のトランシーバー。TXは使わない |
-| I2C | GPIO8（SDA）/ GPIO9（SCL） | タッチ、CH422G、MPU-6050で共用 |
+| I2C | GPIO8（SDA）/ GPIO9（SCL） | タッチ、CH422G、IMUで共用 |
 | DI0ボタン | CH422G EXIO0 | DI0とGNDの間に無電圧接点のボタン |
+| DI1ボタン | CH422G EXIO5 | DI1とGNDの間に無電圧接点のボタン。押すたびに画面が循環する |
 | microSD（SPI） | GPIO11（MOSI）/ GPIO12（SCK）/ GPIO13（MISO）、CSはCH422G EXIO4 | CSはマウント後ずっとLow（マウント前にCS Highで空クロックを送って同期）。MISOは内部プルアップ必須（無いとCRCエラー）。10 MHz。DI0の読み取りとはロックで排他 |
 
-- **DI0ボタン**：短押しで次の曲、0.7秒長押しで前の曲（BLE HID）。リーン角画面を開いている間の短押しは最大角のリセットになる。
+- **DI0ボタン**：短押しで次の曲、0.7秒長押しで前の曲（BLE HID）。リーン角画面を開いている間の短押しは最大角のリセット、設定（GoProプリセット）画面での短押しは次のプリセットへの切替（未接続時は接続）になる。
+- **DI1ボタン**：押すたびに DASH → HISTORY → SETTINGS → LEAN と画面が循環する。
 - **電源**：バイクのUSB電源から取る。MacのUSBだけで動かすと画面が上下にずれることがあった。
 - GPIO全体の割り当ては [esp32-s3-touch-lcd-43b-gpio-datasheet.md](esp32-s3-touch-lcd-43b-gpio-datasheet.md) を参照。B無し版とは割り当てが違う。
 
@@ -147,7 +150,7 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 | NVS `trip` / `state` | 今日の距離・時間・速度・リーン角 | 最大60秒ごと（100 m か 60秒分たまったら）、停車5秒後、日付の確定時と変更時 |
 | `history` パーティション（NVS、64 KB） | 1日1キーで過去の日（キー名 `yyyymmdd`） | 日付が変わった時に前日分を1回だけ |
 | NVS `fuel` | 燃料残量、学習した係数 | trip と同じ方針。リセット時は即時 |
-| NVS `imu` / `cal` | IMUの校正 | 校正した時 |
+| NVS `imu` / `cal`・`cal_lsm` | IMUの校正（センサーごと） | 校正した時 |
 | NVS `diag` | 異常リセットの回数と最後の原因 | 起動時 |
 | `coredump` パーティション | クラッシュ時のコアダンプ | クラッシュ時 |
 | microSD `SHOTS/` | スクリーンショット | 下スワイプ時 |
@@ -168,7 +171,7 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 | `main/trip_odometer.c` | 今日の距離・時間・速度・リーン角の集計と保存 |
 | `main/ride_history.c` | 日ごとの履歴（`history` パーティション） |
 | `main/history_view.c` | RIDE HISTORY画面 |
-| `main/imu_lean.c` | MPU-6050からリーン角を計算、校正 |
+| `main/imu_lean.c` | IMU（LSM6DSOX / MPU-6050）からリーン角を計算、校正、フリーズ復旧 |
 | `main/lean_view.c` | リーン角画面 |
 | `main/fuel_gauge.c` | 仮想燃料計 |
 | `main/ble_time.c` | BLE接続管理、CTSで時刻合わせ |
@@ -188,7 +191,12 @@ SPEEDの列は水色、LEANの列は黄緑で表示する。
 - 停車中：加速度から求めた重力の傾き（時定数 0.5秒）
 - 走行中：`atan(車速 × ヨーレート / g)`（時定数 2秒、車速はCANの車輪速）
 
-止まっていて静止しているときは、ジャイロのバイアスも少しずつ補正する。
+ジャイロのバイアス（ゼロ点のズレ）は次の2つの場面で少しずつ学習する。ヨーレートのバイアスは走行中の基準値を速度に比例してずらす（2 dps・72 km/hで約4°）ため、直進時の偽のバンク角の主因になる。
+
+- 停車して静止しているとき（エンジンのアイドリング振動でも学習できるよう判定は緩め）
+- 20 km/h以上で直進・直立が数秒続いたとき（直立は加速度で判定するので、表示がずれていても学習は止まらない）
+
+センサーが応答しなくなった場合（フリーズ、コネクタの接触不良など）は、再初期化を試み、続くようならI2Cバスのリセットも行う。シリアルログには毎秒 `lean= acc= ref= roll= yaw= bias_u= str= v=` が出るので、直進時の `yaw=` のずれやバイアス学習の成立（`str=` の蓄積）を確認できる。
 
 ## ビルドと書き込み
 
