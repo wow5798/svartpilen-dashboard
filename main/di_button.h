@@ -21,3 +21,8 @@ esp_err_t di_button_start(void);
    LVGL. */
 typedef bool (*di_button_short_hook_t)(void);
 void di_button_set_short_hook(di_button_short_hook_t hook);
+
+/* Push button on DI1 (EXIO5, wired like DI0): the hook is called from the
+   button task on each press (debounced). Must not touch LVGL. */
+typedef void (*di_button_press_hook_t)(void);
+void di_button_set_di1_hook(di_button_press_hook_t hook);

@@ -581,13 +581,13 @@ static void dash_gesture_event(lv_event_t *event)
 static atomic_bool lean_screen_active;
 static atomic_bool settings_screen_active;
 
-/* DI0 short press: on the settings (GoPro preset) screen it toggles
-   recording, on the lean screen it resets the peak lean; elsewhere it
+/* DI0 short press: on the settings (GoPro preset) screen it switches to
+   the next preset and records with it (or connects), on the lean screen it resets the peak lean; elsewhere it
    sends "next track". */
 static bool di0_short_press(void)
 {
     if (atomic_load(&settings_screen_active)) {
-        ble_gopro_toggle_recording();
+        ble_gopro_next_preset();
         return true;
     }
     if (!atomic_load(&lean_screen_active)) {
@@ -595,6 +595,42 @@ static bool di0_short_press(void)
     }
     imu_lean_reset_peaks();
     return true;
+}
+
+/* DI1 press: next screen, in the swipe-left order DASH -> HISTORY ->
+   SETTINGS -> LEAN -> DASH. Set in the button task, applied in the
+   LVGL task (can_ui_update). */
+static atomic_bool di1_next_screen;
+
+static void di1_press(void)
+{
+    atomic_store(&di1_next_screen, true);
+}
+
+static void show_next_screen(void)
+{
+    lv_obj_t *const order[] = { dash_screen, history_screen, settings_screen,
+                                lean_screen };
+    const int count = (int)(sizeof(order) / sizeof(order[0]));
+    lv_obj_t *const active = lv_screen_active();
+    lv_obj_t *next = dash_screen;   /* from any other screen (boot summary) */
+    for (int i = 0; i < count; i++) {
+        if (order[i] != NULL && order[i] == active) {
+            for (int k = 1; k < count; k++) {
+                if (order[(i + k) % count] != NULL) {
+                    next = order[(i + k) % count];
+                    break;
+                }
+            }
+            break;
+        }
+    }
+    if (fuel_overlay != NULL) {
+        lv_obj_set_hidden(fuel_overlay, true);
+    }
+    if (next != NULL && next != active) {
+        lv_screen_load(next);
+    }
 }
 
 /* Lean screen calibration buttons: user data = imu_cal_step_t. */
@@ -880,6 +916,10 @@ static void set_throttle_bar_width(int32_t width)
 static void can_ui_update(lv_timer_t *timer)
 {
     (void)timer;
+
+    if (atomic_exchange(&di1_next_screen, false)) {
+        show_next_screen();
+    }
 
     const int can_state = atomic_load(&pending_can_state);
     static int applied_gopro = -1;
@@ -1319,6 +1359,7 @@ void app_main(void)
     /* DI0 push button -> next (short) / previous (long) track over BLE HID;
        the short press is screen-dependent (see di0_short_press). */
     di_button_set_short_hook(di0_short_press);
+    di_button_set_di1_hook(di1_press);
     esp_err_t button_result = di_button_start();
     if (button_result != ESP_OK) {
         ESP_LOGE(TAG, "DI0 button unavailable: %s", esp_err_to_name(button_result));

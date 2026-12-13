@@ -11,6 +11,7 @@
 #include "waveshare_rgb_lcd_port.h"
 
 static volatile di_button_short_hook_t s_short_hook;
+static volatile di_button_press_hook_t s_di1_hook;
 
 static const char *TAG = "di_button";
 
@@ -41,12 +42,13 @@ static const char *TAG = "di_button";
 #define CH422G_SYSTEM_OUTPUT   0x01
 #define CH422G_SYSTEM_INPUT    0x00
 #define DI0_BIT                0x01   /* EXIO0 */
+#define DI1_BIT                0x20   /* EXIO5 */
 
 #define SAMPLE_PERIOD_MS       20
 #define DEBOUNCE_SAMPLES       3      /* 60 ms stable */
 #define LONG_PRESS_MS          700    /* held this long: previous track */
 #define I2C_TIMEOUT_MS         100
-#define TASK_STACK_SIZE        3072
+#define TASK_STACK_SIZE        3584   /* 3072 left 820 B with DI1 */
 #define TASK_PRIORITY          2
 #define WINDOW_PRIORITY        10     /* above can_rx (8): no preemption */
 #define WINDOW_WARN_US         2000   /* log such a window at once */
@@ -103,6 +105,10 @@ static void di_button_task(void *argument)
     uint32_t errors = 0;
     TickType_t pressed_at = 0;
     bool long_sent = false;
+    /* DI1: debounced like DI0; acts on the press. */
+    bool di1_stable = false;
+    bool di1_candidate = false;
+    int di1_same = 0;
 
     uint32_t samples = 0;
     for (;;) {
@@ -124,6 +130,24 @@ static void di_button_task(void *argument)
                 ESP_LOGW(TAG, "CH422G read failed");
             }
             continue;
+        }
+
+        const bool di1 = (levels & DI1_BIT) == 0;
+        if (di1 == di1_candidate) {
+            if (di1_same < DEBOUNCE_SAMPLES) {
+                di1_same++;
+            }
+        } else {
+            di1_candidate = di1;
+            di1_same = 1;
+        }
+        if (di1_same >= DEBOUNCE_SAMPLES && di1_candidate != di1_stable) {
+            di1_stable = di1_candidate;
+            ESP_LOGI(TAG, "DI1 %s", di1_stable ? "pressed" : "released");
+            const di_button_press_hook_t hook = s_di1_hook;
+            if (di1_stable && hook != NULL) {
+                hook();
+            }
         }
 
         const bool pressed = (levels & DI0_BIT) == 0;
@@ -164,6 +188,11 @@ static void di_button_task(void *argument)
 void di_button_set_short_hook(di_button_short_hook_t hook)
 {
     s_short_hook = hook;
+}
+
+void di_button_set_di1_hook(di_button_press_hook_t hook)
+{
+    s_di1_hook = hook;
 }
 
 esp_err_t di_button_start(void)
