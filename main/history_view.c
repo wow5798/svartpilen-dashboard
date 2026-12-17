@@ -13,6 +13,7 @@ LV_FONT_DECLARE(lv_font_dinish_bold_88);
 LV_FONT_DECLARE(lv_font_dinish_semibold_16);
 LV_FONT_DECLARE(lv_font_dinish_semibold_20);
 LV_FONT_DECLARE(lv_font_dinish_semibold_28);
+LV_FONT_DECLARE(lv_font_dinish_semibold_40);
 LV_FONT_DECLARE(lv_font_jp_weekday_16);
 
 #define C_BG       0x080E15
@@ -102,12 +103,22 @@ static lv_obj_t *s_card_fact[CARDS][CARD_FACTS];
    view: one short line per step, coloured by the lean there. */
 static ride_tracks_t s_detail_tracks;
 static float s_detail_peak[2];
+static ride_moment_t s_detail_peak_at[2];   /* rpm etc. at each peak */
 static uint32_t s_detail_day;
 #define TRACK_SEGS (RIDE_TRACK_POINTS - 1)
 #define TRACK_X    24          /* drawing area in the track box */
 #define TRACK_Y    64
 #define TRACK_W    704
 #define TRACK_H    316
+/* Peak figures: a column at the track box's right edge (LEFT) or left
+   edge (RIGHT); the line is drawn beside it, so they never overlap. The
+   lean in DINish bold 88, speed and RPM below it in semibold 40. */
+#define PEAK_LABEL_W 230       /* "12000 rpm" in DINish semibold 40 */
+#define PEAK_LEAN_H  84        /* bold 88: line height 81 */
+#define PEAK_INFO_H  80        /* two lines (line height 38) + spacing */
+#define PEAK_LABEL_H (PEAK_LEAN_H + PEAK_INFO_H)
+#define PEAK_GAP     16
+#define LINE_W       (TRACK_W - PEAK_LABEL_W - PEAK_GAP)
 static lv_obj_t *s_track;
 static lv_obj_t *s_track_title;
 static lv_obj_t *s_track_note;
@@ -115,7 +126,8 @@ static lv_obj_t *s_track_seg[TRACK_SEGS];
 static lv_point_precise_t s_track_pts[TRACK_SEGS][2];
 static lv_obj_t *s_track_start;
 static lv_obj_t *s_track_peak;
-static lv_obj_t *s_track_peak_label;
+static lv_obj_t *s_track_peak_label;   /* speed and RPM */
+static lv_obj_t *s_track_peak_lean;    /* lean, large */
 static lv_obj_t *s_track_start_label;
 static lv_obj_t *s_track_scale;
 static lv_obj_t *s_track_scale_label;
@@ -607,6 +619,8 @@ static void show_detail(const ride_day_t *day, bool month)
     s_detail_day = month ? 0 : day->date;
     s_detail_peak[0] = day->peak_left;
     s_detail_peak[1] = day->peak_right;
+    s_detail_peak_at[0] = day->at_peak_left;
+    s_detail_peak_at[1] = day->at_peak_right;
     char text[32];
     if (month) {
         /* Month totals carry yyyymm. */
@@ -756,6 +770,7 @@ static void show_track(int side)
     lv_obj_set_hidden(s_track_start_label, !drawable);
     lv_obj_set_hidden(s_track_peak, !drawable);
     lv_obj_set_hidden(s_track_peak_label, !drawable);
+    lv_obj_set_hidden(s_track_peak_lean, !drawable);
     lv_obj_set_hidden(s_track_scale, !drawable);
     lv_obj_set_hidden(s_track_scale_label, !drawable);
     for (int i = 0; i < TRACK_SEGS; i++) {
@@ -764,9 +779,11 @@ static void show_track(int side)
     if (drawable) {
         const float w = fmaxf(max_x - min_x, 1.0f);
         const float h = fmaxf(max_y - min_y, 1.0f);
-        float scale = fminf((TRACK_W - 40) / w, (TRACK_H - 40) / h);
+        /* The line's area: the track box minus the figures' column. */
+        const float line_x = side == 0 ? TRACK_X : TRACK_X + PEAK_LABEL_W + PEAK_GAP;
+        float scale = fminf((LINE_W - 40) / w, (TRACK_H - 40) / h);
         scale = fminf(scale, 20.0f);   /* px per metre */
-        const float cx = TRACK_X + TRACK_W / 2.0f - (min_x + max_x) / 2.0f * scale;
+        const float cx = line_x + LINE_W / 2.0f - (min_x + max_x) / 2.0f * scale;
         const float cy = TRACK_Y + TRACK_H / 2.0f + (min_y + max_y) / 2.0f * scale;
         for (int i = 0; i < RIDE_TRACK_POINTS; i++) {
             px[i] = cx + px[i] * scale;
@@ -786,17 +803,28 @@ static void show_track(int side)
         lv_obj_set_pos(s_track_start_label, (int32_t)px[0] + 10, (int32_t)py[0] - 8);
         const int pk = t->peak_index < RIDE_TRACK_POINTS ? t->peak_index : 0;
         place_dot(s_track_peak, px[pk], py[pk]);
-        snprintf(text, sizeof(text), "%d" DEG " %d km/h",
-                 (int)lroundf(s_detail_peak[side]), t->kmh[pk]);
+        /* Lean, speed and RPM at the peak, one per line, large. */
+        char rpm[16];
+        format_rpm(&s_detail_peak_at[side], rpm, sizeof(rpm));
+        snprintf(text, sizeof(text), "%d" DEG, (int)lroundf(s_detail_peak[side]));
+        lv_label_set_text(s_track_peak_lean, text);
+        snprintf(text, sizeof(text), "%d km/h\n%s", t->kmh[pk], rpm);
         lv_label_set_text(s_track_peak_label, text);
-        /* Label on the outside of the turn (away from the centre). */
-        const bool label_left = px[pk] > TRACK_X + TRACK_W / 2.0f;
-        lv_obj_set_pos(s_track_peak_label,
-                       label_left ? (int32_t)px[pk] - 172 : (int32_t)px[pk] + 14,
-                       (int32_t)py[pk] - 12);
-        lv_obj_set_style_text_align(s_track_peak_label,
-                                    label_left ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_LEFT,
-                                    LV_PART_MAIN);
+        /* LEFT: right edge, right-aligned; RIGHT: left edge, left-aligned.
+           Vertically level with the peak, inside the box. */
+        int32_t label_y = (int32_t)py[pk] - PEAK_LABEL_H / 2;
+        if (label_y < TRACK_Y) {
+            label_y = TRACK_Y;
+        }
+        if (label_y > TRACK_Y + TRACK_H - PEAK_LABEL_H) {
+            label_y = TRACK_Y + TRACK_H - PEAK_LABEL_H;
+        }
+        const int32_t label_x = side == 0 ? TRACK_X + TRACK_W - PEAK_LABEL_W : TRACK_X;
+        const lv_text_align_t align = side == 0 ? LV_TEXT_ALIGN_RIGHT : LV_TEXT_ALIGN_LEFT;
+        lv_obj_set_pos(s_track_peak_lean, label_x, label_y);
+        lv_obj_set_pos(s_track_peak_label, label_x, label_y + PEAK_LEAN_H);
+        lv_obj_set_style_text_align(s_track_peak_lean, align, LV_PART_MAIN);
+        lv_obj_set_style_text_align(s_track_peak_label, align, LV_PART_MAIN);
 
         /* Scale bar: a round length of 60..150 px. */
         static const int lengths[] = {2, 5, 10, 20, 50, 100, 200, 500, 1000};
@@ -889,8 +917,12 @@ static void create_track_view(lv_obj_t *screen)
     s_track_peak = make_dot(box, 16, C_TEXT);
     lv_obj_set_style_border_color(s_track_peak, lv_color_hex(C_BG), LV_PART_MAIN);
     lv_obj_set_style_border_width(s_track_peak, 3, LV_PART_MAIN);
-    s_track_peak_label = make_text(box, "", 0, 0, 160, 26, &lv_font_dinish_semibold_20,
-                                   C_TEXT, LV_TEXT_ALIGN_LEFT);
+    s_track_peak_lean = make_text(box, "", 0, 0, PEAK_LABEL_W, PEAK_LEAN_H,
+                                  &lv_font_dinish_bold_88, C_TEXT,
+                                  LV_TEXT_ALIGN_LEFT);
+    s_track_peak_label = make_text(box, "", 0, 0, PEAK_LABEL_W, PEAK_INFO_H,
+                                   &lv_font_dinish_semibold_40, C_TEXT,
+                                   LV_TEXT_ALIGN_LEFT);
 
     /* Legend (lean colours) and scale bar along the bottom. */
     static const struct { const char *text; int deg; } legend[] = {
