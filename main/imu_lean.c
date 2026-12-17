@@ -645,7 +645,7 @@ static void run_calibration(int step)
         s_calibrated = false;
         ESP_LOGI(TAG, "Upright: up=(%.3f %.3f %.3f) gyro bias=(%.2f %.2f %.2f)",
                  up[0], up[1], up[2], gyro[0], gyro[1], gyro[2]);
-        set_view(false, 0.0f, "STEP 2: LEAN THE BIKE RIGHT, TAP LEAN R");
+        set_view(false, 0.0f, "STEP 2: LEAN THE BIKE LEFT, TAP LEAN L");
         return;
     }
 
@@ -653,11 +653,12 @@ static void run_calibration(int step)
         set_view(false, 0.0f, "DO STEP 1 FIRST: UPRIGHT");
         return;
     }
-    /* Leaned right, the true vertical appears towards the bike's left. */
+    /* Leaned left (towards the side stand), the true vertical appears
+       towards the bike's right: its sideways part, negated, is left. */
     float left[3];
     const float a_up = dot3(acc, s_cal.up);
     for (int i = 0; i < 3; i++) {
-        left[i] = acc[i] - a_up * s_cal.up[i];
+        left[i] = -(acc[i] - a_up * s_cal.up[i]);
     }
     const float side = sqrtf(dot3(left, left));
     const float tilt_deg = atan2f(side, a_up) * DEG;
@@ -673,7 +674,7 @@ static void run_calibration(int step)
     memcpy(s_cal.fwd, fwd, sizeof(fwd));
     s_calibrated = true;
     save_cal();
-    ESP_LOGI(TAG, "Lean right %.1f deg: fwd=(%.3f %.3f %.3f) left=(%.3f %.3f %.3f)",
+    ESP_LOGI(TAG, "Lean left %.1f deg: fwd=(%.3f %.3f %.3f) left=(%.3f %.3f %.3f)",
              tilt_deg, fwd[0], fwd[1], fwd[2], left[0], left[1], left[2]);
     set_view(false, 0.0f, "CALIBRATED");
 }

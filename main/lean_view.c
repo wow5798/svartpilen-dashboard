@@ -729,7 +729,7 @@ lv_obj_t *lean_view_create(lv_event_cb_t gesture_cb, lv_event_cb_t cal_cb)
     /* IMU calibration buttons (above the catcher), top right. The user
        data is the step: 1 = upright, 2 = leaned right. */
     make_button(screen, 560, 8, 112, 40, "UPRIGHT", cal_cb, 1);
-    make_button(screen, 680, 8, 112, 40, "LEAN R", cal_cb, 2);
+    make_button(screen, 680, 8, 112, 40, "LEAN L", cal_cb, 2);
     make_button(screen, 440, 8, 112, 40, "MAX RESET", cal_cb, 3);
 
     lean_view_set(false, 0.0f);

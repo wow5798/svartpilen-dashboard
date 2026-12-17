@@ -14,7 +14,8 @@
  * The sensor can be mounted in any orientation: a two-step calibration on
  * the lean screen teaches it the bike's axes (stored in NVS).
  *   1. Bike upright and still  -> imu_lean_calibrate(IMU_CAL_UPRIGHT)
- *   2. Bike leaned to the RIGHT -> imu_lean_calibrate(IMU_CAL_LEAN_RIGHT)
+ *   2. Bike leaned to the LEFT (side stand side)
+ *                               -> imu_lean_calibrate(IMU_CAL_LEAN_LEFT)
  *
  * Lean = integrated roll rate (gyro), pulled slowly towards a reference:
  * the gravity tilt when stopped, or atan(speed * yaw rate / g) when moving
@@ -23,7 +24,7 @@
 
 typedef enum {
     IMU_CAL_UPRIGHT = 1,
-    IMU_CAL_LEAN_RIGHT = 2,
+    IMU_CAL_LEAN_LEFT = 2,
 } imu_cal_step_t;
 
 typedef struct {
