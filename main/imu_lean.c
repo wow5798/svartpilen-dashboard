@@ -9,6 +9,7 @@
 #include "freertos/task.h"
 #include "nvs.h"
 #include "can_bus.h"
+#include "sd_card.h"
 #include "trip_odometer.h"
 #include "waveshare_rgb_lcd_port.h"
 
@@ -878,10 +879,25 @@ static void imu_task(void *argument)
         const TickType_t now = xTaskGetTickCount();
         if ((now - last_log) >= pdMS_TO_TICKS(1000)) {
             last_log = now;
-            ESP_LOGI(TAG, "lean=%+.1f acc=%+.1f ref=%+.1f roll=%+.1f yaw=%+.1f v=%.0f bias_u=%+.2f str=%.1f",
+            ESP_LOGI(TAG, "lean=%+.1f acc=%+.1f ref=%+.1f roll=%+.1f yaw=%+.1f v=%.0f bias_u=%+.2f str=%.1f still=%.1f yaw_s=%+.2f roll_s=%+.2f acc_s=%+.1f anorm_s=%.2f gmag_s=%.1f",
                      lean, lean_acc, reference, roll_rate, g_u,
                      have_speed ? speed_kmh : -1.0,
-                     dot3(s_cal.gyro_bias, s_cal.up), straight_s);
+                     dot3(s_cal.gyro_bias, s_cal.up), straight_s, still_s,
+                     yaw_s, roll_s, lean_acc_s, acc_norm_s, gyro_mag_s);
+            /* Same row to the SD card (LEAN/LEANnnnn.CSV): the serial
+               log is unreachable while riding. See docs/lean-log-guide.md. */
+            const sd_lean_row_t row = {
+                .timestamp_ms = (uint32_t)(now * portTICK_PERIOD_MS),
+                .lean = lean, .acc = lean_acc, .ref = reference,
+                .roll = roll_rate, .yaw = g_u,
+                .speed_kmh = have_speed ? (float)speed_kmh : -1.0f,
+                .bias_u = dot3(s_cal.gyro_bias, s_cal.up),
+                .str_s = straight_s,
+                .yaw_s = yaw_s, .roll_s = roll_s, .acc_s = lean_acc_s,
+                .acc_norm_s = acc_norm_s, .gyro_mag_s = gyro_mag_s,
+                .still_s = still_s,
+            };
+            sd_card_lean_log(&row);
         }
     }
 }

@@ -17,6 +17,7 @@
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 #include "fw_update.h"
 #include "ride_history.h"
@@ -33,6 +34,7 @@ static const char *TAG = "sd_card";
 #define UPDATE_DONE    SD_MOUNT_POINT "/UPDATED.BIN"
 #define UPDATE_BAD     SD_MOUNT_POINT "/UPDATE.BAD"
 #define SHOT_DIR       SD_MOUNT_POINT "/SHOTS"
+#define LEAN_DIR       SD_MOUNT_POINT "/LEAN"
 
 #define SD_SPI_HOST    SPI2_HOST
 #define SD_PIN_MOSI    GPIO_NUM_11
@@ -52,6 +54,16 @@ static ride_day_t s_chunk[EXPORT_CHUNK];   /* SD task only */
 #define NOTIFY_EXPORT  0x01
 #define NOTIFY_SHOT    0x02
 
+/* Lean diagnostic log: rows queue from the IMU task, the SD task
+   appends them to LEAN/LEANnnnn.CSV (new file each boot). The file
+   stays open; rows are flushed and fsync'd every LEAN_FLUSH_MS, so a
+   key-off power cut loses at most that much (2 s) while the card sees
+   one small write burst per flush instead of one per row. */
+#define LEAN_QUEUE_LEN 16
+#define LEAN_FLUSH_MS  2000
+static QueueHandle_t s_lean_queue;
+static FILE *s_lean_file;        /* SD task only */
+
 /* Screenshot handed over by the LVGL task (owned by the SD task until
    it is written and freed). */
 static uint16_t *volatile s_shot_px;
@@ -59,6 +71,13 @@ static int s_shot_w;
 static int s_shot_h;
 static int s_next_shot = 1;       /* SS00001.JPG ... */
 static volatile int s_shot_result;   /* number saved, -1 failed, 0 none */
+
+void sd_card_lean_log(const sd_lean_row_t *row)
+{
+    if (s_lean_queue != NULL) {
+        xQueueSend(s_lean_queue, row, 0);
+    }
+}
 
 bool sd_card_mounted(void)
 {
@@ -458,6 +477,66 @@ static bool export_history(void)
     return true;
 }
 
+/* Opens LEAN/LEANnnnn.CSV with the next free number and writes the
+   header. Caller holds the EXIO lock. Failure leaves s_lean_file NULL
+   and the log silently off. */
+static void lean_log_open(void)
+{
+    mkdir(LEAN_DIR, 0775);
+    int next = 1;
+    DIR *dir = opendir(LEAN_DIR);
+    if (dir != NULL) {
+        struct dirent *e;
+        while ((e = readdir(dir)) != NULL) {
+            int n;
+            char ext[4] = "";
+            if (sscanf(e->d_name, "LEAN%4d.%3s", &n, ext) == 2 &&
+                strcmp(ext, "CSV") == 0 && n >= next) {
+                next = n + 1;
+            }
+        }
+        closedir(dir);
+    }
+    char path[48];
+    snprintf(path, sizeof(path), LEAN_DIR "/LEAN%04d.CSV", next);
+    s_lean_file = fopen(path, "w");
+    if (s_lean_file == NULL) {
+        ESP_LOGW(TAG, "Cannot create %s", path);
+        return;
+    }
+    fputs("timestamp_ms,lean,acc,ref,roll,yaw,speed_kmh,bias_u,str,"
+          "yaw_s,roll_s,acc_s,acc_norm_s,gyro_mag_s,still\n", s_lean_file);
+    fflush(s_lean_file);
+    fsync(fileno(s_lean_file));
+    ESP_LOGI(TAG, "Lean log %s", path);
+}
+
+/* Appends queued rows and syncs. Caller holds the EXIO lock. */
+static void lean_log_drain(void)
+{
+    if (s_lean_file == NULL) {
+        sd_lean_row_t drop;
+        while (xQueueReceive(s_lean_queue, &drop, 0) == pdTRUE) {
+        }
+        return;
+    }
+    sd_lean_row_t r;
+    bool wrote = false;
+    while (xQueueReceive(s_lean_queue, &r, 0) == pdTRUE) {
+        fprintf(s_lean_file,
+                "%" PRIu32 ",%.1f,%.1f,%.1f,%.1f,%.1f,%.0f,%.2f,%.1f,"
+                "%.2f,%.2f,%.1f,%.2f,%.1f,%.1f\n",
+                r.timestamp_ms, r.lean, r.acc, r.ref, r.roll, r.yaw,
+                r.speed_kmh, r.bias_u, r.str_s, r.yaw_s, r.roll_s,
+                r.acc_s, r.acc_norm_s, r.gyro_mag_s, r.still_s);
+        wrote = true;
+    }
+    if (wrote) {
+        fflush(s_lean_file);
+        fsync(fileno(s_lean_file));
+    }
+}
+
 static void sd_task(void *arg)
 {
     (void)arg;
@@ -471,6 +550,7 @@ static void sd_task(void *arg)
         fw_update_from_file(UPDATE_BIN, UPDATE_DONE, UPDATE_BAD);
         export_history();
         scan_shots();
+        lean_log_open();
     }
     waveshare_exio_unlock();
     if (!s_mounted) {
@@ -481,7 +561,15 @@ static void sd_task(void *arg)
 
     for (;;) {
         uint32_t bits = 0;
-        xTaskNotifyWait(0, UINT32_MAX, &bits, portMAX_DELAY);
+        xTaskNotifyWait(0, UINT32_MAX, &bits, pdMS_TO_TICKS(LEAN_FLUSH_MS));
+        if (bits == 0) {
+            /* Periodic lean-log flush. */
+            if (waveshare_exio_lock(EXIO_LOCK_MS)) {
+                lean_log_drain();
+                waveshare_exio_unlock();
+            }
+            continue;
+        }
         if (bits & NOTIFY_EXPORT) {
             /* Let a burst of changes (several deletes) settle into one write. */
             vTaskDelay(pdMS_TO_TICKS(500));
@@ -506,6 +594,7 @@ static void sd_task(void *arg)
         if (bits & NOTIFY_EXPORT) {
             export_history();
         }
+        lean_log_drain();
         waveshare_exio_unlock();
     }
 }
@@ -514,6 +603,12 @@ esp_err_t sd_card_start(void)
 {
     if (s_task != NULL) {
         return ESP_OK;
+    }
+    if (s_lean_queue == NULL) {
+        s_lean_queue = xQueueCreate(LEAN_QUEUE_LEN, sizeof(sd_lean_row_t));
+        if (s_lean_queue == NULL) {
+            return ESP_ERR_NO_MEM;
+        }
     }
     if (xTaskCreate(sd_task, "sd_card", SD_TASK_STACK, NULL, SD_TASK_PRIORITY,
                     &s_task) != pdPASS) {
