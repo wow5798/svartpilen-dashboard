@@ -44,6 +44,8 @@ static i2c_master_bus_handle_t s_bus;
 #define LSM_CTRL1_XL     0x10
 #define LSM_CTRL2_G      0x11
 #define LSM_CTRL3_C      0x12
+#define LSM_CTRL4_C      0x13
+#define LSM_CTRL6_C      0x15
 #define LSM_CTRL8_XL     0x17
 #define LSM_OUTX_L_G     0x22      /* gyro 6 bytes, then accel at 0x28 */
 
@@ -506,16 +508,25 @@ static esp_err_t read_sample(float acc[3], float gyro[3])
 static esp_err_t sensor_setup(void)
 {
     if (s_kind == IMU_LSM6DSOX) {
-        /* CTRL3_C: BDU + IF_INC (auto-increment for the burst read).
-           CTRL1_XL: 104 Hz, +/-4 g (FS_XL=10), LPF2 on (ODR/4 = 26 Hz,
-           close to the MPU-6050's 21 Hz DLPF).
-           CTRL2_G: 104 Hz, +/-500 dps (FS_G=01); gyro LPF2 is fixed
-           by the ODR (33 Hz at 104 Hz). CTRL8_XL left at default:
-           HPCF_XL=000 keeps the LPF2 path (no high-pass/slope). */
+        /* Engine vibration (big single: ~83 Hz at 5000 rpm) sits above
+           the 50 Hz Nyquist of the 100 Hz task. The sensor runs at
+           833 Hz and its own filters cut that band before the task
+           reads, so it does not fold into a false slow motion.
+           Values from DS12814 Rev 4:
+           CTRL3_C 0x44: BDU + IF_INC (auto-increment for the burst read).
+           CTRL1_XL 0x7A: 833 Hz (0111), +/-4 g (FS_XL=10), LPF2_XL_EN.
+           CTRL8_XL 0x60: HPCF_XL=011 -> LPF2 at ODR/45 = 18.5 Hz (Table 72).
+           CTRL2_G 0x74: 833 Hz (0111), +/-500 dps (FS_G=01).
+           CTRL4_C 0x02: LPF1_SEL_G; other bits default 0.
+           CTRL6_C 0x06: FTYPE=110 -> gyro LPF1 25.0 Hz at 833 Hz
+           (Table 67); XL_HM_MODE=0 keeps high-performance mode. */
         esp_err_t err;
         if ((err = write_reg(LSM_CTRL3_C, 0x44)) != ESP_OK ||
-            (err = write_reg(LSM_CTRL1_XL, 0x4A)) != ESP_OK ||
-            (err = write_reg(LSM_CTRL2_G, 0x44)) != ESP_OK) {
+            (err = write_reg(LSM_CTRL8_XL, 0x60)) != ESP_OK ||
+            (err = write_reg(LSM_CTRL1_XL, 0x7A)) != ESP_OK ||
+            (err = write_reg(LSM_CTRL6_C, 0x06)) != ESP_OK ||
+            (err = write_reg(LSM_CTRL4_C, 0x02)) != ESP_OK ||
+            (err = write_reg(LSM_CTRL2_G, 0x74)) != ESP_OK) {
             return err;
         }
         return ESP_OK;
@@ -563,6 +574,21 @@ static const char *cal_key(void)
     return s_kind == IMU_LSM6DSOX ? "cal_lsm" : NVS_KEY;
 }
 
+/* Sensor and calibration into the raw log, so a ride can be replayed. */
+static void note_cal(void)
+{
+    char text[192];
+    snprintf(text, sizeof(text),
+             "imu=%s up=%.4f %.4f %.4f left=%.4f %.4f %.4f fwd=%.4f %.4f %.4f "
+             "gyro_bias=%.3f %.3f %.3f",
+             s_kind == IMU_LSM6DSOX ? "LSM6DSOX" : "MPU-6050",
+             s_cal.up[0], s_cal.up[1], s_cal.up[2],
+             s_cal.left[0], s_cal.left[1], s_cal.left[2],
+             s_cal.fwd[0], s_cal.fwd[1], s_cal.fwd[2],
+             s_cal.gyro_bias[0], s_cal.gyro_bias[1], s_cal.gyro_bias[2]);
+    sd_card_raw_note(text);
+}
+
 static void load_cal(void)
 {
     nvs_handle_t nvs;
@@ -578,6 +604,7 @@ static void load_cal(void)
         s_have_upright = true;
         ESP_LOGI(TAG, "Calibration loaded: up=(%.2f %.2f %.2f) fwd=(%.2f %.2f %.2f)",
                  cal.up[0], cal.up[1], cal.up[2], cal.fwd[0], cal.fwd[1], cal.fwd[2]);
+        note_cal();
     }
     nvs_close(nvs);
 }
@@ -675,6 +702,7 @@ static void run_calibration(int step)
     memcpy(s_cal.fwd, fwd, sizeof(fwd));
     s_calibrated = true;
     save_cal();
+    note_cal();
     ESP_LOGI(TAG, "Lean left %.1f deg: fwd=(%.3f %.3f %.3f) left=(%.3f %.3f %.3f)",
              tilt_deg, fwd[0], fwd[1], fwd[2], left[0], left[1], left[2]);
     set_view(false, 0.0f, "CALIBRATED");
@@ -830,7 +858,10 @@ static void imu_task(void *argument)
                            fabsf(acc_norm_s - 1.0f) < 0.15f &&
                            gyro_mag_s < CAL_MAX_GYRO_DPS * 2.0f;
         still_s = still ? still_s + dt : fmaxf(0.0f, still_s - 2.0f * dt);
-        if (still_s > 1.0f) {
+        /* `still` too: the leaky counter stays above 1 s for half the
+           stop time after pulling away, and learning then would soak up
+           real turn rates (seen in logs as +-19 dps bias swings). */
+        if (still && still_s > 1.0f) {
             for (int i = 0; i < 3; i++) {
                 s_cal.gyro_bias[i] +=
                     (gyro_s[i] - s_cal.gyro_bias[i]) * (dt / 2.0f);
@@ -870,6 +901,16 @@ static void imu_task(void *argument)
         s_sample_kmh = have_speed ? (float)speed_kmh : -1.0f;
         current_rpm_gear(&s_sample_rpm, &s_sample_gear);
         set_view(true, lean, "");
+
+        const sd_raw_row_t raw = {
+            .timestamp_ms = (uint32_t)(xTaskGetTickCount() * portTICK_PERIOD_MS),
+            .acc = {acc[0], acc[1], acc[2]},
+            .gyro = {gyro[0], gyro[1], gyro[2]},
+            .lean = lean,
+            .speed_kmh = s_sample_kmh,
+            .rpm = s_sample_rpm,
+        };
+        sd_card_raw_log(&raw);
 
         /* Path for the peak tracks: yaw about the true vertical. */
         const float lr_now = lean / DEG;

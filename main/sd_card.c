@@ -64,6 +64,20 @@ static ride_day_t s_chunk[EXPORT_CHUNK];   /* SD task only */
 static QueueHandle_t s_lean_queue;
 static FILE *s_lean_file;        /* SD task only */
 
+/* Raw IMU log (100 Hz): queued from the IMU task, appended by the SD task
+   at each lean flush. The file is opened and closed per flush, so it never
+   holds one of the two FATFS file slots (max_files) between flushes. The
+   queue holds 4 s and lives in PSRAM: internal RAM is short. */
+#define RAW_QUEUE_LEN  400
+static QueueHandle_t s_raw_queue;
+static StaticQueue_t s_raw_queue_ctl;
+static char s_raw_path[32];      /* SD task only; "" = raw log off */
+static volatile uint32_t s_raw_dropped;
+static char s_raw_note[192];     /* under s_note_lock */
+static uint32_t s_raw_note_seq;  /* under s_note_lock */
+static uint32_t s_raw_note_done; /* SD task only */
+static portMUX_TYPE s_note_lock = portMUX_INITIALIZER_UNLOCKED;
+
 /* Screenshot handed over by the LVGL task (owned by the SD task until
    it is written and freed). */
 static uint16_t *volatile s_shot_px;
@@ -77,6 +91,21 @@ void sd_card_lean_log(const sd_lean_row_t *row)
     if (s_lean_queue != NULL) {
         xQueueSend(s_lean_queue, row, 0);
     }
+}
+
+void sd_card_raw_log(const sd_raw_row_t *row)
+{
+    if (s_raw_queue != NULL && xQueueSend(s_raw_queue, row, 0) != pdTRUE) {
+        s_raw_dropped++;
+    }
+}
+
+void sd_card_raw_note(const char *text)
+{
+    portENTER_CRITICAL(&s_note_lock);
+    strlcpy(s_raw_note, text, sizeof(s_raw_note));
+    s_raw_note_seq++;
+    portEXIT_CRITICAL(&s_note_lock);
 }
 
 bool sd_card_mounted(void)
@@ -509,6 +538,65 @@ static void lean_log_open(void)
     fflush(s_lean_file);
     fsync(fileno(s_lean_file));
     ESP_LOGI(TAG, "Lean log %s", path);
+
+    snprintf(s_raw_path, sizeof(s_raw_path), LEAN_DIR "/RAW%04d.CSV", next);
+    FILE *raw = fopen(s_raw_path, "w");
+    if (raw == NULL) {
+        ESP_LOGW(TAG, "Cannot create %s", s_raw_path);
+        s_raw_path[0] = '\0';
+        return;
+    }
+    fputs("timestamp_ms,ax_g,ay_g,az_g,gx_dps,gy_dps,gz_dps,lean,speed_kmh,rpm\n", raw);
+    fclose(raw);
+    ESP_LOGI(TAG, "Raw IMU log %s", s_raw_path);
+}
+
+/* Appends queued raw samples (and a changed note) to the raw log.
+   Caller holds the EXIO lock. */
+static void raw_log_drain(void)
+{
+    if (s_raw_queue == NULL) {
+        return;
+    }
+    sd_raw_row_t r;
+    if (s_raw_path[0] == '\0') {
+        while (xQueueReceive(s_raw_queue, &r, 0) == pdTRUE) {
+        }
+        return;
+    }
+    char note[sizeof(s_raw_note)];
+    portENTER_CRITICAL(&s_note_lock);
+    const uint32_t note_seq = s_raw_note_seq;
+    if (note_seq != s_raw_note_done) {
+        memcpy(note, s_raw_note, sizeof(note));
+    }
+    portEXIT_CRITICAL(&s_note_lock);
+    const uint32_t dropped = s_raw_dropped;
+    if (note_seq == s_raw_note_done && dropped == 0 &&
+        uxQueueMessagesWaiting(s_raw_queue) == 0) {
+        return;
+    }
+
+    FILE *f = fopen(s_raw_path, "a");
+    if (f == NULL) {
+        ESP_LOGW(TAG, "Cannot append %s", s_raw_path);
+        return;   /* the queue fills and drops; retried next flush */
+    }
+    if (note_seq != s_raw_note_done) {
+        fprintf(f, "# %s\n", note);
+        s_raw_note_done = note_seq;
+    }
+    if (dropped > 0) {
+        s_raw_dropped -= dropped;
+        fprintf(f, "# dropped %" PRIu32 " samples\n", dropped);
+    }
+    while (xQueueReceive(s_raw_queue, &r, 0) == pdTRUE) {
+        fprintf(f, "%" PRIu32 ",%.4f,%.4f,%.4f,%.2f,%.2f,%.2f,%.2f,%.1f,%u\n",
+                r.timestamp_ms, r.acc[0], r.acc[1], r.acc[2],
+                r.gyro[0], r.gyro[1], r.gyro[2], r.lean, r.speed_kmh,
+                (unsigned)r.rpm);
+    }
+    fclose(f);
 }
 
 /* Appends queued rows and syncs. Caller holds the EXIO lock. */
@@ -566,6 +654,7 @@ static void sd_task(void *arg)
             /* Periodic lean-log flush. */
             if (waveshare_exio_lock(EXIO_LOCK_MS)) {
                 lean_log_drain();
+                raw_log_drain();
                 waveshare_exio_unlock();
             }
             continue;
@@ -595,6 +684,7 @@ static void sd_task(void *arg)
             export_history();
         }
         lean_log_drain();
+        raw_log_drain();
         waveshare_exio_unlock();
     }
 }
@@ -608,6 +698,14 @@ esp_err_t sd_card_start(void)
         s_lean_queue = xQueueCreate(LEAN_QUEUE_LEN, sizeof(sd_lean_row_t));
         if (s_lean_queue == NULL) {
             return ESP_ERR_NO_MEM;
+        }
+    }
+    if (s_raw_queue == NULL) {
+        uint8_t *storage = heap_caps_malloc(RAW_QUEUE_LEN * sizeof(sd_raw_row_t),
+                                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (storage != NULL) {   /* without it only the raw log is off */
+            s_raw_queue = xQueueCreateStatic(RAW_QUEUE_LEN, sizeof(sd_raw_row_t),
+                                             storage, &s_raw_queue_ctl);
         }
     }
     if (xTaskCreate(sd_task, "sd_card", SD_TASK_STACK, NULL, SD_TASK_PRIORITY,

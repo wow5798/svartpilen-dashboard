@@ -59,5 +59,25 @@ typedef struct {
    dropped without a card or when the queue is full). Safe from any task. */
 void sd_card_lean_log(const sd_lean_row_t *row);
 
+/* One raw IMU sample per IMU cycle (100 Hz) for replaying the lean filter
+   after a ride: sensor axes, before calibration and bias removal. */
+typedef struct {
+    uint32_t timestamp_ms;   /* since boot */
+    float acc[3];            /* g */
+    float gyro[3];           /* deg/s, bias not removed */
+    float lean;              /* filter output, deg, + = right */
+    float speed_kmh;         /* -1 when unknown */
+    uint16_t rpm;            /* 0 = engine off / no data */
+} sd_raw_row_t;
+
+/* Queues a raw sample for LEAN/RAWnnnn.CSV (same number as the LEAN file).
+   Never blocks; dropped without a card or when the queue is full (the
+   file then gets a "# dropped" line). Safe from any task. */
+void sd_card_raw_log(const sd_raw_row_t *row);
+
+/* Sets a description (sensor, calibration axes, gyro bias) written to the
+   raw log as a "# ..." line when it opens and whenever it changes. */
+void sd_card_raw_note(const char *text);
+
 /* Card mounted. */
 bool sd_card_mounted(void);
