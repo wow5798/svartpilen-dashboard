@@ -890,7 +890,7 @@ static void imu_task(void *argument)
                               fabsf(acc_norm_s - 1.0f) < 0.1f;
         straight_s = straight ? straight_s + dt
                               : fmaxf(0.0f, straight_s - 2.0f * dt);
-        if (straight_s > 3.0f) {
+        if (straight && straight_s > 3.0f) {   /* same leak issue as `still` */
             const float gain = dt / 10.0f;   /* ~10 s of straight riding */
             for (int i = 0; i < 3; i++) {
                 s_cal.gyro_bias[i] +=
