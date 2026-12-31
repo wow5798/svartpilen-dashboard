@@ -118,6 +118,9 @@ CONFIG_LV_USE_SNAPSHOT=y
 # SW
 #
 CONFIG_LV_DRAW_SW_DRAW_UNIT_CNT=2
+# Draw thread stacks are internal RAM (x2). 8192 left the fuel task
+# without memory on the bike (SD + IMU running); measured use ~1.7 KB.
+CONFIG_LV_DRAW_THREAD_STACK_SIZE=4096
 # end of SW
 # end of Rendering Configuration
 

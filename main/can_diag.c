@@ -5,8 +5,10 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 
 static const char *TAG = "can_diag";
@@ -194,8 +196,11 @@ static void diag_task(void *argument)
 
 void can_diag_start(void)
 {
-    if (xTaskCreate(diag_task, "can_diag", DIAG_TASK_STACK, NULL,
-                    DIAG_TASK_PRIORITY, NULL) != pdPASS) {
+    /* Stack in PSRAM: internal RAM is short, and this task never writes
+       flash (a PSRAM stack must not, the cache is off meanwhile). */
+    if (xTaskCreateWithCaps(diag_task, "can_diag", DIAG_TASK_STACK, NULL,
+                            DIAG_TASK_PRIORITY, NULL,
+                            MALLOC_CAP_SPIRAM) != pdPASS) {
         ESP_LOGE(TAG, "failed to start the diagnostic log task");
         return;
     }
